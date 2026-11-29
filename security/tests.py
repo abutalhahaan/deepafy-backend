@@ -797,7 +797,7 @@ class TwoFactorLockoutTests(TestCase):
         )
         self.profile = SecurityProfile.objects.get(identity=self.identity)
 
-    def test_three_failed_attempts_lock_for_fifteen_minutes(self):
+    def test_three_failed_attempts_lock_for_two_minutes(self):
         from datetime import timedelta
         from django.utils import timezone
         from security.two_factor import register_failed_two_factor_attempt
@@ -814,11 +814,11 @@ class TwoFactorLockoutTests(TestCase):
         self.assertEqual(self.profile.two_factor_verification_attempts, 3)
         self.assertGreaterEqual(
             locked_until,
-            timezone.now() + timedelta(minutes=14, seconds=59),
+            timezone.now() + timedelta(minutes=1, seconds=59),
         )
         self.assertLessEqual(
             locked_until,
-            timezone.now() + timedelta(minutes=15, seconds=1),
+            timezone.now() + timedelta(minutes=2, seconds=1),
         )
 
     def test_successful_verification_resets_attempts_and_lockout(self):
@@ -1470,7 +1470,7 @@ class ChangePasswordTests(TestCase):
         )
         send_alert.assert_called_once()
 
-    def test_three_invalid_totp_attempts_trigger_fifteen_minute_lockout(self):
+    def test_three_invalid_totp_attempts_trigger_two_minute_lockout(self):
         from datetime import timedelta
 
         self.enable_totp()
@@ -1489,5 +1489,5 @@ class ChangePasswordTests(TestCase):
         self.assertIsNotNone(self.profile.two_factor_locked_until)
         self.assertGreaterEqual(
             self.profile.two_factor_locked_until,
-            timezone.now() + timedelta(minutes=14, seconds=59),
+            timezone.now() + timedelta(minutes=1, seconds=59),
         )

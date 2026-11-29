@@ -393,25 +393,40 @@ class LoginSerializer(serializers.Serializer):
     )      
 
 class ForgotPasswordSerializer(serializers.Serializer):
-    identifier = serializers.CharField(
-        max_length=255,
-    )      
+    identifier = serializers.CharField(max_length=255)
+
 
 class VerifyOTPSerializer(serializers.Serializer):
-    user_id = serializers.UUIDField()
+    challenge_token = serializers.CharField(max_length=128)
+    otp = serializers.CharField(min_length=6, max_length=6)
 
-    otp = serializers.CharField(
-        min_length=6,
-        max_length=6,
-    )    
+
+class VerifyResetLocationSerializer(serializers.Serializer):
+    challenge_token = serializers.CharField(max_length=128)
+    latitude = serializers.FloatField()
+    longitude = serializers.FloatField()
+    accuracy_meters = serializers.FloatField()
+
+
+class VerifyResetTwoFactorSerializer(serializers.Serializer):
+    challenge_token = serializers.CharField(max_length=128)
+    method = serializers.ChoiceField(choices=["totp", "recovery_code"])
+    code = serializers.CharField(min_length=1, max_length=128)
+
 
 class ResetPasswordSerializer(serializers.Serializer):
-    user_id = serializers.UUIDField()
+    reset_token = serializers.CharField(max_length=128)
+    new_password = serializers.CharField(write_only=True, min_length=8)
+    confirm_password = serializers.CharField(write_only=True, min_length=8)
 
-    new_password = serializers.CharField(
-        write_only=True,
-        min_length=8,
-    )    
+    def validate(self, attrs):
+        if attrs["new_password"] != attrs["confirm_password"]:
+            raise serializers.ValidationError({
+                "confirm_password": "Passwords do not match."
+            })
+        return attrs
+
+
 class InstitutionSignupSerializer(serializers.Serializer):
     first_name = serializers.CharField(
         max_length=100,

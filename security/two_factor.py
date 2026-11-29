@@ -116,7 +116,7 @@ def get_active_totp_method(profile):
 
 
 MAX_TWO_FACTOR_ATTEMPTS = 3
-TWO_FACTOR_LOCKOUT_MINUTES = 15
+TWO_FACTOR_LOCKOUT_MINUTES = 2
 
 
 @transaction.atomic

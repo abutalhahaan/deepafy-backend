@@ -112,7 +112,7 @@ def verify_totp_setup(request):
     if locked:
         return Response(
             {
-                "detail": "Too many failed attempts. Try again after 15 minutes.",
+                "detail": "Too many failed attempts. Try again after 2 minutes.",
                 "locked_until": locked_until.isoformat(),
             },
             status=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -210,7 +210,7 @@ def regenerate_recovery_codes(request):
     if locked:
         return Response(
             {
-                "detail": "Too many failed attempts. Try again after 15 minutes.",
+                "detail": "Too many failed attempts. Try again after 2 minutes.",
                 "locked_until": locked_until.isoformat(),
             },
             status=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -268,7 +268,7 @@ def disable_two_factor(request):
     if locked:
         return Response(
             {
-                "detail": "Too many failed attempts. Try again after 15 minutes.",
+                "detail": "Too many failed attempts. Try again after 2 minutes.",
                 "locked_until": locked_until.isoformat(),
             },
             status=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -376,7 +376,7 @@ def verify_two_factor_login(request):
         if locked:
             return Response(
                 {
-                    "detail": "Too many failed attempts. Try again after 15 minutes.",
+                    "detail": "Too many failed attempts. Try again after 2 minutes.",
                     "code": "two_factor_locked",
                     "locked_until": locked_until.isoformat(),
                 },

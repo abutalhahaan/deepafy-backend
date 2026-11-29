@@ -1,6 +1,7 @@
 import json
 import secrets
 import hashlib
+import logging
 
 from datetime import date, timedelta
 from core.services.image_processor import process_image
@@ -14,6 +15,8 @@ from security.models import (
     TwoFactorLoginChallenge,
 )
 from security.trusted_location_verification import consume_trusted_location_verification
+from security.trusted_location import verify_trusted_location
+from security.password_views import send_password_change_alert
 from security.login_email import send_login_attempt_alert
 from security.jwt_authentication import create_versioned_refresh_token
 from security.password_login import (
@@ -25,11 +28,18 @@ from security.two_factor import (
     get_active_totp_method,
     decrypt_totp_secret,
     verify_totp_code,
+    verify_and_consume_totp_code,
     consume_recovery_code,
     check_two_factor_lockout,
     register_failed_two_factor_attempt,
     reset_two_factor_attempts,
 )
+
+from django.contrib.auth.hashers import make_password, check_password
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.core.mail import send_mail
+from django.conf import settings
 
 from django.http.multipartparser import (
     MultiPartParser,
@@ -46,6 +56,9 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 from category_engine.models import Category
 from companies.models import Country
+
+logger = logging.getLogger(__name__)
+
 
 from .permissions import (
 
@@ -94,6 +107,8 @@ from .serializers import (
     ResetPasswordSerializer,
     SignupSerializer,
     VerifyOTPSerializer,
+    VerifyResetLocationSerializer,
+    VerifyResetTwoFactorSerializer,
 )
 
 
@@ -5858,7 +5873,7 @@ def login(request):
                 send_login_attempt_alert(identity, "password_verified")
                 return JsonResponse(
                     {
-                        "detail": "Too many failed 2FA attempts. Try again after 15 minutes.",
+                        "detail": "Too many failed 2FA attempts. Try again after 2 minutes.",
                         "code": "two_factor_locked",
                         "locked_until": locked_until.isoformat(),
                     },
@@ -5939,6 +5954,40 @@ def logout(request):
 
     except Exception:
         return JsonResponse({"detail": "Invalid or expired refresh token."}, status=400)
+
+
+def send_password_reset_otp_email(identity, otp):
+    profile = SecurityProfile.objects.filter(identity=identity).first()
+    recipients = []
+
+    primary_email = (identity.email or "").strip()
+    if identity.is_email_verified and primary_email:
+        recipients.append(primary_email)
+
+    recovery_email = (profile.recovery_email or "").strip() if profile else ""
+    if recovery_email and recovery_email.lower() not in {email.lower() for email in recipients}:
+        recipients.append(recovery_email)
+
+    for recipient in recipients:
+        try:
+            sent = send_mail(
+                subject="Deepafy Password Reset Verification Code",
+                message=(
+                    f"Your Deepafy password reset verification code is: {otp}\n\n"
+                    "This code expires in 10 minutes and can only be used once.\n"
+                    "If you did not request this, you can ignore this email.\n\n"
+                    "Never share this code with anyone."
+                ),
+                from_email=settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER,
+                recipient_list=[recipient],
+                fail_silently=False,
+            )
+            if sent == 1:
+                return True
+        except Exception:
+            logger.exception("Unable to send password reset OTP for identity ID %s.", identity.pk)
+
+    return False
 
 
 @csrf_exempt

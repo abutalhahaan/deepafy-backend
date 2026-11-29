@@ -127,7 +127,7 @@ def change_password(request):
             if locked:
                 return Response(
                     {
-                        "detail": "Too many failed verification attempts. Try again after 15 minutes.",
+                        "detail": "Too many failed verification attempts. Try again after 2 minutes.",
                         "locked_until": locked_until.isoformat(),
                     },
                     status=status.HTTP_429_TOO_MANY_REQUESTS,

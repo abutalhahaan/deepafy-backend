@@ -954,6 +954,30 @@ class PasswordResetOTP(models.Model):
         max_length=6,
     )
 
+    otp_hash = models.CharField(max_length=128, blank=True, default="")
+
+    challenge_token_hash = models.CharField(max_length=64, blank=True, default="")
+
+    challenge_token_expires_at = models.DateTimeField(null=True, blank=True)
+
+    challenge_stage = models.CharField(max_length=20, blank=True, default="")
+
+    trusted_location_required = models.BooleanField(default=False)
+
+    two_factor_required = models.BooleanField(default=False)
+    trusted_location_verified = models.BooleanField(default=False)
+    two_factor_verified = models.BooleanField(default=False)
+
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+
+    locked_until = models.DateTimeField(null=True, blank=True)
+
+    reset_token_hash = models.CharField(max_length=128, blank=True, default="")
+
+    reset_token_expires_at = models.DateTimeField(null=True, blank=True)
+
+    reset_token_used_at = models.DateTimeField(null=True, blank=True)
+
     expires_at = models.DateTimeField()
 
     is_used = models.BooleanField(

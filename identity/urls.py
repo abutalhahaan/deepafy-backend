@@ -2,6 +2,7 @@ from django.urls import path
 from security.token_refresh import VersionedTokenRefreshView
 
 from . import views
+from . import password_reset
 
 
 urlpatterns = [
@@ -28,18 +29,28 @@ urlpatterns = [
     ),
     path(
         "forgot-password/",
-        views.forgot_password,
+        password_reset.forgot_password,
         name="forgot-password",
     ),
     path(
         "verify-otp/",
-        views.verify_otp,
+        password_reset.verify_otp,
         name="verify-otp",
     ),
     path(
         "reset-password/",
-        views.reset_password,
+        password_reset.reset_password,
         name="reset-password",
+    ),
+    path(
+        "verify-reset-location/",
+        password_reset.verify_reset_location,
+        name="verify-reset-location",
+    ),
+    path(
+        "verify-reset-2fa/",
+        password_reset.verify_reset_two_factor,
+        name="verify-reset-2fa",
     ),
     path(
         "",

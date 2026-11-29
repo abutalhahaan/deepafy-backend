@@ -1,5 +1,6 @@
 import io
 import json
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.core import mail
@@ -11,6 +12,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from django.core.files.uploadedfile import SimpleUploadedFile
 
 from django.test import TestCase
+from django.utils import timezone
 
 from category_engine.models import Category
 
@@ -28,6 +30,7 @@ from .models import (
     PersonalHobby,
     PersonalInterestedCategory,
     PersonalLanguage,
+    PasswordResetOTP,
     ProfessionalAccount,
     Skill,
     UserIdentity,
@@ -3366,7 +3369,7 @@ class TwoFactorLoginTests(TestCase):
         self.assertIn("refresh", data)
         self.assertFalse(data["recovery_code_used"])
 
-    def test_three_invalid_totp_attempts_lock_login_for_fifteen_minutes(self):
+    def test_three_invalid_totp_attempts_lock_login_for_two_minutes(self):
         login_response = self.login()
         challenge_token = login_response.json()["challenge_token"]
 
@@ -3631,3 +3634,486 @@ class LoginEmailAlertTests(TestCase):
 
             self.assertEqual(response.status_code, 200)
             self.assertIn("access", response.json())
+
+
+class ForgotPasswordTests(TestCase):
+    def setUp(self):
+        from security.models import SecurityProfile, SecurityPreference
+
+        self.identity = UserIdentity.objects.create(
+            email="forgot-password@example.com",
+            username="forgot-password",
+            mobile_number="01700000001",
+            status=UserIdentity.Status.ACTIVE,
+            is_active=True,
+            is_email_verified=True,
+        )
+
+        self.profile, _ = SecurityProfile.objects.get_or_create(
+            identity=self.identity,
+        )
+        self.preference, _ = SecurityPreference.objects.get_or_create(
+            profile=self.profile,
+        )
+        self.otp = None
+
+    def capture_otp(self, identity, otp):
+        self.otp = otp
+        return True
+
+    def start_reset(self):
+        with patch(
+            "identity.password_reset._send_password_reset_otp",
+            side_effect=self.capture_otp,
+        ):
+            response = self.client.post(
+                "/api/identity/forgot-password/",
+                data=json.dumps({
+                    "identifier": self.identity.username,
+                }),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(self.otp)
+        return response.json()["challenge_token"]
+
+    def verify_otp(self, challenge_token):
+        return self.client.post(
+            "/api/identity/verify-otp/",
+            data=json.dumps({
+                "challenge_token": challenge_token,
+                "otp": self.otp,
+            }),
+            content_type="application/json",
+        )
+
+    def test_both_settings_off(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.verify_otp(self.start_reset())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "reset_password")
+        self.assertIn("reset_token", response.json())
+
+    def test_trusted_location_on(self):
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.verify_otp(self.start_reset())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "trusted_location")
+
+    def test_two_factor_on(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.verify_otp(self.start_reset())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "two_factor")
+
+    def test_trusted_location_enabled_during_reset_flow(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        challenge_token = self.start_reset()
+
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        response = self.verify_otp(challenge_token)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "trusted_location")
+
+    def test_trusted_location_disabled_during_reset_flow(self):
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        challenge_token = self.start_reset()
+
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        response = self.verify_otp(challenge_token)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "reset_password")
+        self.assertIn("reset_token", response.json())
+
+    def test_two_factor_enabled_during_reset_flow(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        challenge_token = self.start_reset()
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.verify_otp(challenge_token)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "two_factor")
+
+    def test_two_factor_disabled_during_reset_flow(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        challenge_token = self.start_reset()
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.verify_otp(challenge_token)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "reset_password")
+        self.assertIn("reset_token", response.json())
+
+    def test_trusted_location_enabled_after_reset_token_issued(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "reset_password")
+
+        reset_token = otp_response.json()["reset_token"]
+
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        new_password = "AnotherStrongPassword#2026"
+        response = self.client.post(
+            "/api/identity/reset-password/",
+            data=json.dumps({
+                "reset_token": reset_token,
+                "new_password": new_password,
+                "confirm_password": new_password,
+            }),
+            content_type="application/json",
+        )
+
+        self.identity.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "trusted_location")
+        self.assertFalse(self.identity.check_password(new_password))
+
+    def test_two_factor_enabled_after_reset_token_issued(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "reset_password")
+
+        reset_token = otp_response.json()["reset_token"]
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        new_password = "AnotherStrongPassword#2026"
+        response = self.client.post(
+            "/api/identity/reset-password/",
+            data=json.dumps({
+                "reset_token": reset_token,
+                "new_password": new_password,
+                "confirm_password": new_password,
+            }),
+            content_type="application/json",
+        )
+
+        self.identity.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "two_factor")
+        self.assertFalse(self.identity.check_password(new_password))
+
+    def test_location_verified_then_requires_current_two_factor(self):
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "trusted_location")
+
+        challenge_token = otp_response.json()["challenge_token"]
+
+        with patch(
+            "identity.password_reset.verify_trusted_location",
+            return_value={
+                "verified": True,
+                "reason": "trusted_location_match",
+            },
+        ):
+            response = self.client.post(
+                "/api/identity/verify-reset-location/",
+                data=json.dumps({
+                    "challenge_token": challenge_token,
+                    "latitude": 23.8103,
+                    "longitude": 90.4125,
+                    "accuracy_meters": 20,
+                }),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "two_factor")
+
+    def test_location_disabled_and_two_factor_enabled_during_location_step(self):
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "trusted_location")
+
+        challenge_token = otp_response.json()["challenge_token"]
+
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.client.post(
+            "/api/identity/verify-reset-location/",
+            data=json.dumps({
+                "challenge_token": challenge_token,
+                "latitude": 23.8103,
+                "longitude": 90.4125,
+                "accuracy_meters": 20,
+            }),
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "two_factor")
+
+    def test_two_factor_verified_then_requires_current_trusted_location(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "two_factor")
+
+        challenge_token = otp_response.json()["challenge_token"]
+
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        with patch(
+            "identity.password_reset.consume_recovery_code",
+            return_value=True,
+        ):
+            response = self.client.post(
+                "/api/identity/verify-reset-2fa/",
+                data=json.dumps({
+                    "challenge_token": challenge_token,
+                    "method": "recovery_code",
+                    "code": "TEST-RECOVERY-CODE",
+                }),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "trusted_location")
+
+    def test_both_settings_disabled_during_two_factor_step(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "two_factor")
+
+        challenge_token = otp_response.json()["challenge_token"]
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        with patch(
+            "identity.password_reset.consume_recovery_code",
+            return_value=True,
+        ):
+            response = self.client.post(
+                "/api/identity/verify-reset-2fa/",
+                data=json.dumps({
+                    "challenge_token": challenge_token,
+                    "method": "recovery_code",
+                    "code": "TEST-RECOVERY-CODE",
+                }),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "reset_password")
+        self.assertIn("reset_token", response.json())
+
+    def test_successful_password_reset_revokes_sessions_and_sends_alert(self):
+        self.preference.trusted_location_enabled = False
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = False
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        otp_response = self.verify_otp(self.start_reset())
+        self.assertEqual(otp_response.status_code, 200)
+        self.assertEqual(otp_response.json()["next_step"], "reset_password")
+
+        reset_token = otp_response.json()["reset_token"]
+        old_token_version = self.profile.token_version
+        new_password = "AnotherStrongPassword#2026"
+
+        with patch(
+            "identity.password_reset.send_password_change_alert"
+        ) as alert_mock:
+            response = self.client.post(
+                "/api/identity/reset-password/",
+                data=json.dumps({
+                    "reset_token": reset_token,
+                    "new_password": new_password,
+                    "confirm_password": new_password,
+                }),
+                content_type="application/json",
+            )
+
+        self.identity.refresh_from_db()
+        self.profile.refresh_from_db()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Password reset successfully", response.json()["message"])
+        self.assertTrue(self.identity.check_password(new_password))
+        self.assertEqual(self.profile.token_version, old_token_version + 1)
+        self.assertIsNotNone(self.profile.password_changed_at)
+        alert_mock.assert_called_once()
+
+    def test_both_settings_on(self):
+        self.preference.trusted_location_enabled = True
+        self.preference.save(update_fields=["trusted_location_enabled"])
+
+        self.profile.two_factor_enabled = True
+        self.profile.save(update_fields=["two_factor_enabled"])
+
+        response = self.verify_otp(self.start_reset())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_step"], "trusted_location")
+
+    def test_email_otp_locks_after_three_incorrect_attempts(self):
+        challenge_token = self.start_reset()
+
+        for attempt in range(1, 4):
+            response = self.client.post(
+                "/api/identity/verify-otp/",
+                data=json.dumps({
+                    "challenge_token": challenge_token,
+                    "otp": "000000",
+                }),
+                content_type="application/json",
+            )
+
+            expected_status = 429 if attempt == 3 else 400
+            self.assertEqual(response.status_code, expected_status)
+
+            record = PasswordResetOTP.objects.get(identity=self.identity)
+            record.refresh_from_db()
+            self.assertEqual(record.failed_attempts, attempt)
+
+        self.assertIsNotNone(record.locked_until)
+        self.assertGreater(record.locked_until, timezone.now())
+        self.assertLessEqual(
+            record.locked_until,
+            timezone.now() + timedelta(minutes=2, seconds=5),
+        )
+
+    def test_email_otp_lockout_blocks_correct_otp(self):
+        challenge_token = self.start_reset()
+
+        for _ in range(3):
+            self.client.post(
+                "/api/identity/verify-otp/",
+                data=json.dumps({
+                    "challenge_token": challenge_token,
+                    "otp": "000000",
+                }),
+                content_type="application/json",
+            )
+
+        response = self.verify_otp(challenge_token)
+
+        self.assertEqual(response.status_code, 429)
+
+    def test_forgot_password_request_cannot_bypass_active_otp_lockout(self):
+        challenge_token = self.start_reset()
+
+        for _ in range(3):
+            self.client.post(
+                "/api/identity/verify-otp/",
+                data=json.dumps({
+                    "challenge_token": challenge_token,
+                    "otp": "000000",
+                }),
+                content_type="application/json",
+            )
+
+        with patch(
+            "identity.password_reset._send_password_reset_otp"
+        ) as send_mock:
+            response = self.client.post(
+                "/api/identity/forgot-password/",
+                data=json.dumps({
+                    "identifier": self.identity.username,
+                }),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        send_mock.assert_not_called()
+        self.assertEqual(
+            PasswordResetOTP.objects.filter(identity=self.identity).count(),
+            1,
+        )
