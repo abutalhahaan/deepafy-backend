@@ -285,17 +285,24 @@ def forgot_password(request):
 
         if record is not None:
             if not _send_password_reset_otp(identity, otp):
-                record.is_used = True
-                record.challenge_token_hash = ""
-                record.challenge_token_expires_at = None
-                record.challenge_stage = ""
-                record.save(update_fields=[
-                    "is_used",
-                    "challenge_token_hash",
-                    "challenge_token_expires_at",
-                    "challenge_stage",
-                ])
-                response_token = secrets.token_urlsafe(32)
+                if settings.DEBUG:
+                    logger.warning(
+                        "DEV ONLY - Password Reset OTP for identity ID %s: %s",
+                        identity.pk,
+                        otp,
+                    )
+                else:
+                    record.is_used = True
+                    record.challenge_token_hash = ""
+                    record.challenge_token_expires_at = None
+                    record.challenge_stage = ""
+                    record.save(update_fields=[
+                        "is_used",
+                        "challenge_token_hash",
+                        "challenge_token_expires_at",
+                        "challenge_stage",
+                    ])
+                    response_token = secrets.token_urlsafe(32)
 
     return JsonResponse(
         {
@@ -597,6 +604,8 @@ def verify_reset_two_factor(request):
         status=200,
     )
 
+@csrf_exempt
+@require_http_methods(["POST"])
 def reset_password(request):
     data, error = _read_json(request)
     if error:
