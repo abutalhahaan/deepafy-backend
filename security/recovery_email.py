@@ -2,10 +2,10 @@ import logging
 import secrets
 from datetime import timedelta
 
-from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.core.mail import send_mail
 from django.utils import timezone
+
+from mail_system.services.sender import send_category_email
 
 from .models import RecoveryEmailVerification
 
@@ -53,15 +53,13 @@ def send_recovery_email_otp(profile, email):
     )
 
     try:
-        sent = send_mail(
+        result = send_category_email(
+            category_code="security",
+            recipient_list=[email],
             subject=subject,
             message=message,
-            from_email=(
-                settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER
-            ),
-            recipient_list=[email],
-            fail_silently=False,
         )
+        sent = result["sent"] == 1
     except Exception:
         verification.used_at = now
         verification.save(update_fields=["used_at"])

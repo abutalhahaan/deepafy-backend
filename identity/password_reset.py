@@ -5,17 +5,17 @@ import secrets
 
 from datetime import timedelta
 
-from django.conf import settings
 from django.contrib.auth.hashers import make_password, check_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.core.mail import send_mail
 from django.db import transaction
 from django.db.models import Q
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+
+from mail_system.services.sender import send_category_email
 
 from .models import PasswordResetOTP, UserIdentity
 from .serializers import (
@@ -186,7 +186,9 @@ def _send_password_reset_otp(identity, otp):
 
     for recipient in recipients:
         try:
-            sent = send_mail(
+            result = send_category_email(
+                category_code="security",
+                recipient_list=[recipient],
                 subject="Deepafy Password Reset Verification Code",
                 message=(
                     f"Your Deepafy password reset verification code is: {otp}\n\n"
@@ -194,14 +196,9 @@ def _send_password_reset_otp(identity, otp):
                     "If you did not request this, you can ignore this email.\n\n"
                     "Never share this code with anyone."
                 ),
-                from_email=(
-                    settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER
-                ),
-                recipient_list=[recipient],
-                fail_silently=False,
             )
 
-            if sent == 1:
+            if result["sent"] == 1:
                 return True
 
         except Exception:

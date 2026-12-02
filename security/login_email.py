@@ -1,8 +1,8 @@
 import logging
 
-from django.conf import settings
-from django.core.mail import send_mail
 from django.utils import timezone
+
+from mail_system.services.sender import send_category_email
 
 from .models import SecurityPreference
 
@@ -60,16 +60,13 @@ def send_login_attempt_alert(identity, outcome):
             "Your password is never included in these emails."
         )
 
-        return bool(send_mail(
+        result = send_category_email(
+            category_code="security",
+            recipient_list=[recipient],
             subject=subject,
             message=body,
-            from_email=(
-                settings.DEFAULT_FROM_EMAIL
-                or settings.EMAIL_HOST_USER
-            ),
-            recipient_list=[recipient],
-            fail_silently=False,
-        ))
+        )
+        return result["sent"] == 1
 
     except Exception:
         logger.exception(

@@ -1,9 +1,7 @@
 import logging
 
-from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.core.mail import send_mail
 
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -11,6 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from identity.models import UserIdentity
+from mail_system.services.sender import send_category_email
 from .models import SecurityProfile
 from .recovery_email import (
     send_recovery_email_otp,
@@ -58,18 +57,15 @@ def recovery_email_status(request):
 
         if old_email:
             try:
-                send_mail(
+                send_category_email(
+                    category_code="security",
+                    recipient_list=[old_email],
                     subject="Deepafy Security Alert: Recovery Email Removed",
                     message=(
                         "Your Recovery Email was removed from your Deepafy "
                         "account. If you did not make this change, secure "
                         "your account immediately."
                     ),
-                    from_email=(
-                        settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER
-                    ),
-                    recipient_list=[old_email],
-                    fail_silently=False,
                 )
             except Exception:
                 logger.exception(
@@ -176,18 +172,15 @@ def verify_recovery_email(request):
 
     if old_email and old_email.lower() != email.lower():
         try:
-            send_mail(
+            send_category_email(
+                category_code="security",
+                recipient_list=[old_email],
                 subject="Deepafy Security Alert: Recovery Email Changed",
                 message=(
                     "The Recovery Email on your Deepafy account was changed. "
                     "If you did not make this change, secure your account "
                     "immediately."
                 ),
-                from_email=(
-                    settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER
-                ),
-                recipient_list=[old_email],
-                fail_silently=False,
             )
         except Exception:
             logger.exception(

@@ -2,10 +2,10 @@ import logging
 
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.core.mail import send_mail
-from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+
+from mail_system.services.sender import send_category_email
 
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -48,7 +48,9 @@ def send_password_change_alert(identity, recovery_email=""):
 
     for recipient in recipients:
         try:
-            send_mail(
+            result = send_category_email(
+                category_code="security",
+                recipient_list=[recipient],
                 subject="Deepafy Security Alert: Password Changed",
                 message=(
                     "Your Deepafy account password was changed successfully.\n\n"
@@ -59,12 +61,13 @@ def send_password_change_alert(identity, recovery_email=""):
                     "This is an automated security notification. "
                     "Your password is never included in this email."
                 ),
-                from_email=(
-                    settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER
-                ),
-                recipient_list=[recipient],
-                fail_silently=False,
             )
+
+            if result["failed"]:
+                logger.error(
+                    "Password change alert delivery failed for identity ID %s.",
+                    getattr(identity, "pk", "unknown"),
+                )
         except Exception:
             logger.exception(
                 "Unable to send password change alert for identity ID %s.",

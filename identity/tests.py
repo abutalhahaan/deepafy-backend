@@ -3571,69 +3571,69 @@ class LoginEmailAlertTests(TestCase):
             content_type="application/json",
         )
 
-    def test_wrong_password_sends_alert_to_saved_email(self):
-        with self.settings(
-            EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
-            DEFAULT_FROM_EMAIL="security@deepafy.com",
-        ):
-            response = self.login(
-                self.identity.username,
-                "WrongPassword123!",
-            )
+    @patch("security.login_email.send_category_email")
+    def test_wrong_password_sends_alert_to_saved_email(self, mock_sender):
+        mock_sender.return_value = {"sent": 1, "failed": 0}
 
-            self.assertEqual(response.status_code, 401)
-            self.assertEqual(len(mail.outbox), 1)
-            self.assertEqual(
-                mail.outbox[0].to,
-                ["login-alert@example.com"],
-            )
-            self.assertNotIn(
-                "WrongPassword123!",
-                mail.outbox[0].body,
-            )
+        response = self.login(
+            self.identity.username,
+            "WrongPassword123!",
+        )
 
-    def test_successful_login_sends_success_alert(self):
-        with self.settings(
-            EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
-            DEFAULT_FROM_EMAIL="security@deepafy.com",
-        ):
-            response = self.login(
-                self.identity.username,
-                "SecureTestPass123!",
-            )
+        self.assertEqual(response.status_code, 401)
+        mock_sender.assert_called_once()
+        self.assertEqual(
+            mock_sender.call_args.kwargs["category_code"],
+            "security",
+        )
+        self.assertEqual(
+            mock_sender.call_args.kwargs["recipient_list"],
+            ["login-alert@example.com"],
+        )
+        self.assertNotIn(
+            "WrongPassword123!",
+            mock_sender.call_args.kwargs["message"],
+        )
 
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(len(mail.outbox), 1)
-            self.assertEqual(
-                mail.outbox[0].to,
-                ["login-alert@example.com"],
-            )
+    @patch("security.login_email.send_category_email")
+    def test_successful_login_sends_success_alert(self, mock_sender):
+        mock_sender.return_value = {"sent": 1, "failed": 0}
 
-    def test_unknown_identifier_does_not_send_email(self):
-        with self.settings(
-            EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
-            DEFAULT_FROM_EMAIL="security@deepafy.com",
-        ):
-            response = self.login(
-                "unknown-user@example.com",
-                "WrongPassword123!",
-            )
+        response = self.login(
+            self.identity.username,
+            "SecureTestPass123!",
+        )
 
-            self.assertEqual(response.status_code, 401)
-            self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(response.status_code, 200)
+        mock_sender.assert_called_once()
+        self.assertEqual(
+            mock_sender.call_args.kwargs["recipient_list"],
+            ["login-alert@example.com"],
+        )
 
-    def test_email_failure_does_not_break_successful_login(self):
-        with patch(
-            "security.login_email.send_mail",
-            side_effect=Exception("SMTP unavailable"),
-        ):
-            response = self.login(
-                self.identity.username,
-                "SecureTestPass123!",
-            )
+    @patch("security.login_email.send_category_email")
+    def test_unknown_identifier_does_not_send_email(self, mock_sender):
+        response = self.login(
+            "unknown-user@example.com",
+            "WrongPassword123!",
+        )
 
-            self.assertEqual(response.status_code, 200)
-            self.assertIn("access", response.json())
+        self.assertEqual(response.status_code, 401)
+        mock_sender.assert_not_called()
+
+    @patch(
+        "security.login_email.send_category_email",
+        side_effect=Exception("SMTP unavailable"),
+    )
+    def test_email_failure_does_not_break_successful_login(self, mock_sender):
+        response = self.login(
+            self.identity.username,
+            "SecureTestPass123!",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access", response.json())
+        mock_sender.assert_called_once()
 
 
 class ForgotPasswordTests(TestCase):
@@ -4116,4 +4116,80 @@ class ForgotPasswordTests(TestCase):
         self.assertEqual(
             PasswordResetOTP.objects.filter(identity=self.identity).count(),
             1,
+        )
+
+
+class PasswordResetEmailDeliveryTests(TestCase):
+    def setUp(self):
+        from security.models import SecurityProfile
+        from .password_reset import _send_password_reset_otp
+
+        self.send_password_reset_otp = _send_password_reset_otp
+
+        self.identity = UserIdentity.objects.create(
+            email="reset-primary@example.com",
+            username="reset-email-test",
+            mobile_number="01700000002",
+            status=UserIdentity.Status.ACTIVE,
+            is_active=True,
+            is_email_verified=True,
+        )
+
+        self.profile = SecurityProfile.objects.get(
+            identity=self.identity,
+        )
+        self.profile.recovery_email = "reset-recovery@example.com"
+        self.profile.save(update_fields=["recovery_email"])
+
+    @patch("identity.password_reset.send_category_email")
+    def test_recovery_email_is_used_when_primary_delivery_fails(
+        self,
+        mocked_sender,
+    ):
+        mocked_sender.side_effect = [
+            {"sent": 0, "failed": 1},
+            {"sent": 1, "failed": 0},
+        ]
+
+        result = self.send_password_reset_otp(
+            self.identity,
+            "123456",
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(mocked_sender.call_count, 2)
+
+        self.assertEqual(
+            mocked_sender.call_args_list[0].kwargs["recipient_list"],
+            ["reset-primary@example.com"],
+        )
+        self.assertEqual(
+            mocked_sender.call_args_list[1].kwargs["recipient_list"],
+            ["reset-recovery@example.com"],
+        )
+
+        for call in mocked_sender.call_args_list:
+            self.assertEqual(
+                call.kwargs["category_code"],
+                "security",
+            )
+
+    @patch("identity.password_reset.send_category_email")
+    def test_recovery_email_is_not_used_when_primary_succeeds(
+        self,
+        mocked_sender,
+    ):
+        mocked_sender.return_value = {"sent": 1, "failed": 0}
+
+        result = self.send_password_reset_otp(
+            self.identity,
+            "123456",
+        )
+
+        self.assertTrue(result)
+        mocked_sender.assert_called_once_with(
+            category_code="security",
+            recipient_list=["reset-primary@example.com"],
+            subject="Deepafy Password Reset Verification Code",
+            message=mocked_sender.call_args.kwargs["message"],
         )

@@ -1065,7 +1065,7 @@ class LoginAttemptEmailAlertTests(TestCase):
         self.profile = SecurityProfile.objects.get(identity=self.identity)
         self.preference = SecurityPreference.objects.get(profile=self.profile)
 
-    @patch("security.login_email.send_mail", return_value=1)
+    @patch("security.login_email.send_category_email", return_value={"sent": 1, "failed": 0})
     def test_email_is_sent_when_alerts_enabled(self, mocked_mail):
         self.preference.login_alerts_enabled = True
         self.preference.save(update_fields=["login_alerts_enabled"])
@@ -1075,7 +1075,7 @@ class LoginAttemptEmailAlertTests(TestCase):
         self.assertTrue(result)
         mocked_mail.assert_called_once()
 
-    @patch("security.login_email.send_mail", return_value=1)
+    @patch("security.login_email.send_category_email", return_value={"sent": 1, "failed": 0})
     def test_email_is_not_sent_when_alerts_disabled(self, mocked_mail):
         self.preference.login_alerts_enabled = False
         self.preference.save(update_fields=["login_alerts_enabled"])
@@ -1085,7 +1085,7 @@ class LoginAttemptEmailAlertTests(TestCase):
         self.assertFalse(result)
         mocked_mail.assert_not_called()
 
-    @patch("security.login_email.send_mail", return_value=1)
+    @patch("security.login_email.send_category_email", return_value={"sent": 1, "failed": 0})
     def test_email_is_sent_when_preference_record_missing(self, mocked_mail):
         self.preference.delete()
 
@@ -1110,7 +1110,7 @@ class RecoveryEmailTests(TestCase):
         self.profile.recovery_email = "old-recovery@example.com"
         self.profile.save(update_fields=["recovery_email"])
 
-        with patch("security.recovery_email.send_mail", return_value=1):
+        with patch("security.recovery_email.send_category_email", return_value={"sent": 1, "failed": 0}):
             request = self.factory.post(
                 "/api/security/recovery-email/",
                 {"email": "new-recovery@example.com"},
@@ -1133,8 +1133,8 @@ class RecoveryEmailTests(TestCase):
 
     def test_otp_is_hashed_and_can_be_verified_once(self):
         with patch(
-            "security.recovery_email.send_mail",
-            return_value=1,
+            "security.recovery_email.send_category_email",
+            return_value={"sent": 1, "failed": 0},
         ) as mocked_mail:
             success, _ = send_recovery_email_otp(
                 self.profile,
@@ -1168,8 +1168,8 @@ class RecoveryEmailTests(TestCase):
 
     def test_three_wrong_attempts_trigger_two_minute_lockout(self):
         with patch(
-            "security.recovery_email.send_mail",
-            return_value=1,
+            "security.recovery_email.send_category_email",
+            return_value={"sent": 1, "failed": 0},
         ):
             send_recovery_email_otp(
                 self.profile,
@@ -1199,8 +1199,8 @@ class RecoveryEmailTests(TestCase):
 
     def test_expired_otp_is_rejected(self):
         with patch(
-            "security.recovery_email.send_mail",
-            return_value=1,
+            "security.recovery_email.send_category_email",
+            return_value={"sent": 1, "failed": 0},
         ):
             send_recovery_email_otp(
                 self.profile,
@@ -1227,8 +1227,8 @@ class RecoveryEmailTests(TestCase):
         self.profile.save(update_fields=["pending_recovery_email"])
 
         with patch(
-            "security.recovery_email.send_mail",
-            return_value=1,
+            "security.recovery_email.send_category_email",
+            return_value={"sent": 1, "failed": 0},
         ) as mocked_mail:
             send_recovery_email_otp(
                 self.profile,

@@ -44,6 +44,7 @@ if not SECRET_KEY:
     raise RuntimeError("SECRET_KEY is missing from environment configuration.")
 
 TOTP_ENCRYPTION_KEY = os.environ.get("TOTP_ENCRYPTION_KEY")
+MAIL_ENCRYPTION_KEY = os.environ.get("MAIL_ENCRYPTION_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -63,6 +64,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'rest_framework_simplejwt.token_blacklist',
     'core',
+    'mail_system.apps.MailSystemConfig',
     'identity.apps.IdentityConfig',
     'security',
     "companies.apps.CompaniesConfig",
