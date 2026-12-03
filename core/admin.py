@@ -1616,3 +1616,26 @@ class AnimationRegistryAdmin(admin.ModelAdmin):
             },
         ),
     )
+
+
+from .models import UserLanguagePreference, UserFontPreference
+
+
+@admin.register(UserLanguagePreference)
+class UserLanguagePreferenceAdmin(admin.ModelAdmin):
+    list_display = ("identity", "language_code", "updated_at")
+    list_filter = ("language_code",)
+    search_fields = ("identity__email", "identity__username")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(UserFontPreference)
+class UserFontPreferenceAdmin(admin.ModelAdmin):
+    list_display = ("identity", "english_font", "bangla_font", "updated_at")
+    search_fields = (
+        "identity__email",
+        "identity__username",
+        "english_font__font_name",
+        "bangla_font__font_name",
+    )
+    readonly_fields = ("created_at", "updated_at")

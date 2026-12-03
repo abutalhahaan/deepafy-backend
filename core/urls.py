@@ -1,8 +1,11 @@
+from .views import user_language_preference, user_font_preference
 from django.urls import path
 
 from .views import central_popup_settings, feature_access_controls, update_feature_access, start_feature_trial, check_feature_access, premium_packages, premium_status, activate_premium, payment_methods, create_payment_transaction, review_payment_transaction, personal_font_styles, personal_font_favorites, editor_image_upload, messaging_appearance, messaging_appearance_update, messaging_appearance_image_update, dmail_inbox, dmail_mailbox_move, dmail_mailbox_list, dmail_send, dmail_reply, dmail_thread, dmail_sent, dmail_draft_save, dmail_draft_list, dmail_draft_update, dmail_draft_delete, dmail_draft_send, message_conversations, message_send, message_conversation_detail, message_send, calendar_list, calendar_favorites, animation_registry_list, animation_user_settings, animation_user_preferences_update, animation_admin_settings, animation_admin_account_settings
 
 urlpatterns = [
+    path("language/preference/", user_language_preference, name="user-language-preference"),
+    path("font/preference/", user_font_preference, name="user-font-preference"),
     path("messages/conversations/", message_conversations, name="message-conversations"),
     path("messages/send/", message_send, name="message-send"),
     path("messages/conversations/<int:conversation_id>/", message_conversation_detail, name="message-conversation-detail"),

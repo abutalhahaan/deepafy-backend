@@ -1,3 +1,4 @@
+import re
 from django.db import models
 from django.core.exceptions import ValidationError
 import uuid
@@ -26,6 +27,8 @@ from .models import (
     AnimationGlobalSetting,
     AnimationAccountSetting,
     AnimationUserPreference,
+    UserLanguagePreference,
+    UserFontPreference,
 )
 from core.services.feature_access import get_current_feature, get_feature_access, start_feature_trial_for_user
 from core.services.image_processor import process_image
@@ -2626,6 +2629,183 @@ def dmail_draft_send(request, draft_id):
         },
         status=200,
     )
+
+# ---------------------------------------------------------------------------
+# Global Language Preference API
+# ---------------------------------------------------------------------------
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def user_language_preference(request):
+    preference, _ = UserLanguagePreference.objects.get_or_create(
+        identity=request.user,
+        defaults={"language_code": UserLanguagePreference.Language.ENGLISH},
+    )
+
+    if request.method == "PATCH":
+        unknown_fields = set(request.data.keys()) - {"language_code"}
+        if unknown_fields:
+            return Response(
+                {"detail": f"Unknown fields: {sorted(unknown_fields)}"},
+                status=400,
+            )
+
+        language_code = request.data.get("language_code")
+        allowed_languages = dict(UserLanguagePreference.Language.choices)
+
+        if not isinstance(language_code, str) or language_code not in allowed_languages:
+            return Response(
+                {"detail": "Unsupported language. Choose 'en' or 'bn'."},
+                status=400,
+            )
+
+        preference.language_code = language_code
+        preference.save(update_fields=["language_code", "updated_at"])
+
+    return Response({
+        "success": True,
+        "language_code": preference.language_code,
+        "language_name": preference.get_language_code_display(),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Global User Font Preference API
+# ---------------------------------------------------------------------------
+
+def _font_for_language(language_code):
+    fonts = PersonalFontStyle.objects.filter(
+        is_enabled=True, language_support__icontains=language_code
+    ).order_by("display_order", "font_name")
+    preferred_key = "lora" if language_code == "en" else "noto_sans_bengali"
+    return fonts.filter(font_key=preferred_key).first() or fonts.first()
+
+
+def _default_typography_settings(english_font, bangla_font):
+    def profile(font):
+        return {"font_key": font.font_key, "color": "#111827", "size": 16, "bold": False, "italic": False}
+    return {
+        "en": {"primary": profile(english_font), "secondary": profile(english_font)},
+        "bn": {"primary": profile(bangla_font), "secondary": profile(bangla_font)},
+    }
+
+
+def _font_preference_payload(request, preference):
+    def font_data(font):
+        return {
+            "font_key": font.font_key, "font_name": font.font_name,
+            "font_family": font.font_family, "font_source": font.font_source,
+            "local_font_file": request.build_absolute_uri(font.local_font_file.url) if font.local_font_file else "",
+            "font_weights": font.font_weights,
+        }
+
+    english_fonts = PersonalFontStyle.objects.filter(
+        is_enabled=True, language_support__icontains="en"
+    ).order_by("display_order", "font_name")
+    bangla_fonts = PersonalFontStyle.objects.filter(
+        is_enabled=True, language_support__icontains="bn"
+    ).order_by("display_order", "font_name")
+    settings = preference.typography_settings or _default_typography_settings(
+        preference.english_font, preference.bangla_font
+    )
+    return {
+        "success": True,
+        "selected_language": preference.selected_language or "en",
+        "typography_settings": settings,
+        "english_font": font_data(preference.english_font),
+        "bangla_font": font_data(preference.bangla_font),
+        "english_fonts": [font_data(font) for font in english_fonts],
+        "bangla_fonts": [font_data(font) for font in bangla_fonts],
+    }
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def user_font_preference(request):
+    english_default = _font_for_language("en")
+    bangla_default = _font_for_language("bn")
+    if english_default is None or bangla_default is None:
+        return Response({"detail": "Enabled English and Bangla fonts must exist in the font registry."}, status=503)
+
+    preference, _ = UserFontPreference.objects.get_or_create(
+        identity=request.user,
+        defaults={
+            "english_font": english_default,
+            "bangla_font": bangla_default,
+            "selected_language": "en",
+            "typography_settings": _default_typography_settings(english_default, bangla_default),
+        },
+    )
+    if not preference.typography_settings:
+        preference.typography_settings = _default_typography_settings(preference.english_font, preference.bangla_font)
+        preference.save(update_fields=["typography_settings", "updated_at"])
+
+    if request.method == "PATCH":
+        allowed = {"english_font", "bangla_font", "selected_language", "typography_settings"}
+        unknown = set(request.data.keys()) - allowed
+        if unknown:
+            return Response({"detail": f"Unknown fields: {sorted(unknown)}"}, status=400)
+
+        updates = {}
+        for field, lang in (("english_font", "en"), ("bangla_font", "bn")):
+            if field not in request.data:
+                continue
+            key = request.data.get(field)
+            font = PersonalFontStyle.objects.filter(
+                font_key=key, is_enabled=True, language_support__icontains=lang
+            ).first() if isinstance(key, str) else None
+            if font is None:
+                return Response({"detail": f"Invalid or disabled {field}."}, status=400)
+            updates[field] = font
+
+        if "selected_language" in request.data:
+            lang = request.data.get("selected_language")
+            if lang not in ("en", "bn"):
+                return Response({"detail": "selected_language must be 'en' or 'bn'."}, status=400)
+            updates["selected_language"] = lang
+
+        if "typography_settings" in request.data:
+            incoming = request.data.get("typography_settings")
+            if not isinstance(incoming, dict):
+                return Response({"detail": "typography_settings must be an object."}, status=400)
+            current = preference.typography_settings or _default_typography_settings(preference.english_font, preference.bangla_font)
+            merged = {"en": dict(current.get("en", {})), "bn": dict(current.get("bn", {}))}
+            for lang in ("en", "bn"):
+                if lang not in incoming:
+                    continue
+                if not isinstance(incoming[lang], dict):
+                    return Response({"detail": f"{lang} settings must be an object."}, status=400)
+                for role in ("primary", "secondary"):
+                    if role not in incoming[lang]:
+                        continue
+                    profile = incoming[lang][role]
+                    if not isinstance(profile, dict) or set(profile) - {"font_key", "color", "size", "bold", "italic"}:
+                        return Response({"detail": f"Invalid {lang}.{role} profile fields."}, status=400)
+                    candidate = {**merged[lang].get(role, {}), **profile}
+                    key = candidate.get("font_key")
+                    if not isinstance(key, str) or not PersonalFontStyle.objects.filter(
+                        font_key=key, is_enabled=True, language_support__icontains=lang
+                    ).exists():
+                        return Response({"detail": f"Invalid {lang}.{role} font_key."}, status=400)
+                    color = candidate.get("color")
+                    if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+                        return Response({"detail": f"Invalid {lang}.{role} color."}, status=400)
+                    size = candidate.get("size")
+                    if isinstance(size, bool) or not isinstance(size, int) or not 10 <= size <= 48:
+                        return Response({"detail": f"{lang}.{role} size must be between 10 and 48."}, status=400)
+                    if not isinstance(candidate.get("bold"), bool) or not isinstance(candidate.get("italic"), bool):
+                        return Response({"detail": f"{lang}.{role} bold and italic must be boolean."}, status=400)
+                    merged[lang][role] = candidate
+            updates["typography_settings"] = merged
+
+        if not updates:
+            return Response({"detail": "Provide at least one font preference setting."}, status=400)
+        for field, value in updates.items():
+            setattr(preference, field, value)
+        preference.save(update_fields=[*updates.keys(), "updated_at"])
+
+    return Response(_font_preference_payload(request, preference))
+
 
 # ---------------------------------------------------------------------------
 # Animation Settings API

@@ -1329,3 +1329,56 @@ class AnimationRegistry(TimeStampedModel):
 
     def __str__(self):
         return f"{self.label} ({self.id})"
+
+
+class UserLanguagePreference(TimeStampedModel):
+    class Language(models.TextChoices):
+        ENGLISH = "en", "English"
+        BANGLA = "bn", "Bangla"
+
+    identity = models.OneToOneField(
+        "identity.UserIdentity",
+        on_delete=models.CASCADE,
+        related_name="language_preference",
+    )
+    language_code = models.CharField(
+        max_length=5,
+        choices=Language.choices,
+        default=Language.ENGLISH,
+    )
+
+    class Meta:
+        verbose_name = "User Language Preference"
+        verbose_name_plural = "User Language Preferences"
+
+    def __str__(self):
+        return f"{self.identity} - {self.language_code}"
+
+
+
+class UserFontPreference(TimeStampedModel):
+    identity = models.OneToOneField(
+        "identity.UserIdentity",
+        on_delete=models.CASCADE,
+        related_name="font_preference",
+    )
+    english_font = models.ForeignKey(
+        PersonalFontStyle,
+        on_delete=models.PROTECT,
+        related_name="english_user_preferences",
+    )
+    bangla_font = models.ForeignKey(
+        PersonalFontStyle,
+        on_delete=models.PROTECT,
+        related_name="bangla_user_preferences",
+    )
+    selected_language = models.CharField(max_length=2, default="en")
+    typography_settings = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = "core_userfontpreference_global"
+        verbose_name = "User Font Preference"
+        verbose_name_plural = "User Font Preferences"
+
+    def __str__(self):
+        return f"{self.identity} - {self.english_font.font_key} / {self.bangla_font.font_key}"
