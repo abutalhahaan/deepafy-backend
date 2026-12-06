@@ -183,6 +183,95 @@ class AccountTypeAPITests(TestCase):
         )          
 
 
+class AccountTypeSwitchAPITests(TestCase):
+    def setUp(self):
+        self.identity = UserIdentity.objects.create(
+            email="switch-owner@example.com",
+            username="switch_owner",
+        )
+        self.other_identity = UserIdentity.objects.create(
+            email="switch-other@example.com",
+            username="switch_other",
+        )
+
+        self.personal = AccountType.objects.create(
+            identity=self.identity,
+            account_type=AccountType.Type.PERSONAL,
+            is_primary=True,
+            is_active=True,
+        )
+        self.professional = AccountType.objects.create(
+            identity=self.identity,
+            account_type=AccountType.Type.PROFESSIONAL,
+            is_primary=False,
+            is_active=True,
+        )
+        self.inactive_institution = AccountType.objects.create(
+            identity=self.identity,
+            account_type=AccountType.Type.INSTITUTION,
+            is_primary=False,
+            is_active=False,
+        )
+
+        refresh = RefreshToken.for_user(self.identity)
+        self.auth_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {refresh.access_token}",
+        }
+
+    def switch_account(self, identity_id, account_type):
+        return self.client.post(
+            "/api/identity/account-types/switch/",
+            data={
+                "identity_id": identity_id,
+                "account_type": account_type,
+            },
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+    def test_owner_can_switch_active_account_type(self):
+        response = self.switch_account(
+            self.identity.id,
+            AccountType.Type.PROFESSIONAL,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["account_type"], "professional")
+        self.assertTrue(response.json()["is_primary"])
+
+        self.personal.refresh_from_db()
+        self.professional.refresh_from_db()
+
+        self.assertFalse(self.personal.is_primary)
+        self.assertTrue(self.professional.is_primary)
+
+    def test_owner_cannot_switch_to_inactive_account_type(self):
+        response = self.switch_account(
+            self.identity.id,
+            AccountType.Type.INSTITUTION,
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+        self.personal.refresh_from_db()
+        self.assertTrue(self.personal.is_primary)
+
+    def test_owner_cannot_switch_another_identity_account_type(self):
+        AccountType.objects.create(
+            identity=self.other_identity,
+            account_type=AccountType.Type.PERSONAL,
+            is_primary=True,
+            is_active=True,
+        )
+
+        response = self.switch_account(
+            self.other_identity.id,
+            AccountType.Type.PERSONAL,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+
 class PersonalAccountTests(TestCase):
     def setUp(self):
         self.identity = UserIdentity.objects.create(

@@ -40,6 +40,11 @@ urlpatterns = [
         name="institution-activity-feed",
     ),
     path(
+        "profile/<str:account_type>/<str:username>/",
+        views.account_activity_profile_feed,
+        name="account-activity-profile-feed",
+    ),
+    path(
         "<int:activity_id>/comments/",
         views.activity_comments,
         name="activity-comments",

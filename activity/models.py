@@ -1,5 +1,7 @@
 from django.db import models
-from identity.models import PersonalAccount
+from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
+from identity.models import PersonalAccount, UserIdentity
 
 
 class Activity(models.Model):
@@ -23,6 +25,24 @@ class Activity(models.Model):
         related_name="activities",
         null=True,
         blank=True,
+    )
+
+    publisher_content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="activity_publishers",
+    )
+    publisher_object_id = models.CharField(max_length=64, null=True, blank=True)
+    publisher = GenericForeignKey("publisher_content_type", "publisher_object_id")
+
+    created_by = models.ForeignKey(
+        UserIdentity,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_activities",
     )
 
     category = models.CharField(
@@ -67,6 +87,26 @@ class ActivityLike(models.Model):
         PersonalAccount,
         on_delete=models.CASCADE,
         related_name="activity_likes",
+        null=True,
+        blank=True,
+    )
+
+    actor_content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="activity_like_actors",
+    )
+    actor_object_id = models.CharField(max_length=64, null=True, blank=True)
+    actor = GenericForeignKey("actor_content_type", "actor_object_id")
+
+    created_by = models.ForeignKey(
+        UserIdentity,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_activity_likes",
     )
 
     created_at = models.DateTimeField(
@@ -76,8 +116,8 @@ class ActivityLike(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["activity", "personal_account"],
-                name="unique_activity_like",
+                fields=["activity", "actor_content_type", "actor_object_id"],
+                name="unique_activity_actor_like",
             )
         ]
         ordering = ["-created_at"]
@@ -106,6 +146,24 @@ class ActivityComment(models.Model):
         related_name="activity_comments",
         null=True,
         blank=True,
+    )
+
+    actor_content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="activity_comment_actors",
+    )
+    actor_object_id = models.CharField(max_length=64, null=True, blank=True)
+    actor = GenericForeignKey("actor_content_type", "actor_object_id")
+
+    created_by = models.ForeignKey(
+        UserIdentity,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_activity_comments",
     )
 
     parent = models.ForeignKey(

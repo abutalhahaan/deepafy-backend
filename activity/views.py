@@ -3,10 +3,11 @@ import json
 from django.http import JsonResponse
 from django.db import models
 from django.db.models import Prefetch
+from django.contrib.contenttypes.models import ContentType
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from identity.models import PersonalAccount
+from identity.models import PersonalAccount, ProfessionalAccount
 from institution.models import InstitutionProfile
 from identity.permissions import (
     is_owner,
@@ -19,38 +20,42 @@ from core.services.html_sanitizer import sanitize_html
 from core.services.image_processor import process_image
 from core.services.feature_access import get_feature_access
 from notifications.services import create_notification
+from .services import (
+    ActivityAccountError,
+    resolve_active_activity_account,
+    get_activity_publisher_filter,
+    get_activity_actor_filter,
+    get_activity_account_author,
+    get_activity_operator,
+)
 
 
 def _serialize_activity_comment_author(comment):
-    if comment.personal_account_id:
-        account = comment.personal_account
-        return {
-            "id": account.id,
-            "display_name": account.display_name,
-            "username": account.username,
-            "profile_photo": (
-                account.profile_photo.url
-                if account.profile_photo
-                else ""
-            ),
-            "first_name": account.identity.first_name,
-            "last_name": account.identity.last_name,
+    if comment.actor is not None:
+        model_name = comment.actor_content_type.model
+        account_types = {
+            "personalaccount": "personal",
+            "institutionprofile": "institution",
+            "professionalaccount": "professional",
         }
+        account_type = account_types.get(model_name)
+        if account_type:
+            return get_activity_account_author(
+                comment.actor,
+                account_type,
+            )
+
+    if comment.personal_account_id:
+        return get_activity_account_author(
+            comment.personal_account,
+            "personal",
+        )
 
     if comment.institution_id:
-        institution = comment.institution
-        return {
-            "id": institution.id,
-            "display_name": institution.institution_name,
-            "username": institution.identity.username,
-            "profile_photo": (
-                institution.logo.url
-                if getattr(institution, "logo", None)
-                else ""
-            ),
-            "first_name": "",
-            "last_name": "",
-        }
+        return get_activity_account_author(
+            comment.institution,
+            "institution",
+        )
 
     return {
         "id": 0,
@@ -62,6 +67,12 @@ def _serialize_activity_comment_author(comment):
     }
 
 
+def _serialize_activity_comment_operator(comment):
+    if comment.created_by_id:
+        return get_activity_operator(comment.created_by)
+    return None
+
+
 def _get_activity_default_appearance():
     return ActivityDefaultAppearance.objects.order_by("id").first()
 
@@ -69,40 +80,41 @@ def _get_activity_default_appearance():
 def _notify_activity_comment_participants(*, activity, comment, actor_user):
     recipients = set()
 
-    # Activity owner
-    if activity.personal_account_id:
-        recipients.add(activity.personal_account.identity)
-    elif activity.institution_id:
-        recipients.add(activity.institution.identity)
+    publisher = activity.publisher
+    if publisher is not None and hasattr(publisher, "identity"):
+        recipients.add(publisher.identity)
 
-    # Existing participants in the activity/thread
     if comment.parent_id is None:
-        participants = (
-            ActivityComment.objects.filter(activity=activity)
-            .select_related(
-                "personal_account__identity",
-                "institution__identity",
-            )
+        participants = ActivityComment.objects.filter(
+            activity=activity,
+        ).select_related(
+            "personal_account__identity",
+            "institution__identity",
+            "actor_content_type",
         )
     else:
-        participants = (
-            ActivityComment.objects.filter(
-                models.Q(id=comment.parent_id)
-                | models.Q(parent_id=comment.parent_id)
-            )
-            .select_related(
-                "personal_account__identity",
-                "institution__identity",
-            )
+        participants = ActivityComment.objects.filter(
+            models.Q(id=comment.parent_id)
+            | models.Q(parent_id=comment.parent_id)
+        ).select_related(
+            "personal_account__identity",
+            "institution__identity",
+            "actor_content_type",
         )
 
     for participant in participants:
-        if participant.personal_account_id:
+        participant_actor = participant.actor
+
+        if participant_actor is not None and hasattr(
+            participant_actor,
+            "identity",
+        ):
+            recipients.add(participant_actor.identity)
+        elif participant.personal_account_id:
             recipients.add(participant.personal_account.identity)
         elif participant.institution_id:
             recipients.add(participant.institution.identity)
 
-    # Do not notify the person/account that created the comment
     recipients.discard(actor_user)
 
     if comment.parent_id is None:
@@ -114,7 +126,6 @@ def _notify_activity_comment_participants(*, activity, comment, actor_user):
         title = "New Reply on Activity Comment"
         message = "Someone replied to an activity comment."
 
-    # Every Activity notification opens the same Activity page.
     action_url = f"/activity?activity={activity.id}&comment={comment.id}"
 
     for recipient in recipients:
@@ -137,81 +148,54 @@ def activity_create(request):
     try:
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
-        return JsonResponse(
-            {
-                "detail": "Invalid JSON."
-            },
-            status=400,
-        )
+        return JsonResponse({"detail": "Invalid JSON."}, status=400)
 
-    activity_type = str(
-        data.get("activity_type", "")
-    ).strip()
-
-    content = sanitize_html(
-        str(data.get("content", "")).strip()
-    )
-
-    category = str(
-        data.get("category", "personal")
-    ).strip()
+    activity_type = str(data.get("activity_type", "")).strip()
+    content = sanitize_html(str(data.get("content", "")).strip())
+    category = str(data.get("category", "personal")).strip()
 
     if not activity_type:
         return JsonResponse(
-            {
-                "detail": "Activity type is required."
-            },
+            {"detail": "Activity type is required."},
             status=400,
         )
 
     if category not in {
-        choice.value
-        for choice in Activity.ActivityCategory
+        choice.value for choice in Activity.ActivityCategory
     }:
         return JsonResponse(
-            {
-                "detail": "Invalid activity category."
-            },
+            {"detail": "Invalid activity category."},
             status=400,
         )
 
+    identity = request.authenticated_identity
+
     try:
-        personal_account = (
-            PersonalAccount.objects.get(
-                identity_id=request.authenticated_identity.id
-            )
-        )
-    except PersonalAccount.DoesNotExist:
-        return JsonResponse(
-            {
-                "detail": "Personal account not found."
-            },
-            status=404,
-        )
+        resolved = resolve_active_activity_account(identity)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
 
     activity = Activity.objects.create(
-        personal_account=personal_account,
+        **resolved["legacy_fields"],
+        **get_activity_publisher_filter(resolved),
+        created_by=identity,
         category=category,
         activity_type=activity_type,
         content=content,
+    )
+
+    author = get_activity_account_author(
+        resolved["account"],
+        resolved["account_type"],
     )
 
     return JsonResponse(
         {
             "id": activity.id,
             "personal_account_id": activity.personal_account_id,
-            "author": {
-                "id": activity.personal_account.id,
-                "display_name": activity.personal_account.display_name,
-                "username": activity.personal_account.username,
-                "profile_photo": (
-                    activity.personal_account.profile_photo.url
-                    if activity.personal_account.profile_photo
-                    else ""
-                ),
-                "first_name": activity.personal_account.identity.first_name,
-                "last_name": activity.personal_account.identity.last_name,
-            },
+            "institution_id": activity.institution_id,
+            "author": author,
+            "operator": get_activity_operator(identity),
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
@@ -226,18 +210,25 @@ def activity_create(request):
     )
 
 
-
 @csrf_exempt
 @require_http_methods(["GET"])
 @require_authentication
 def activity_feed(request):
+    identity = request.authenticated_identity
+
+    try:
+        resolved_actor = resolve_active_activity_account(identity)
+        actor_filter = get_activity_actor_filter(resolved_actor)
+    except ActivityAccountError:
+        actor_filter = None
+
     activities = (
-        Activity.objects.filter(
-            is_published=True
-        )
+        Activity.objects.filter(is_published=True)
         .select_related(
             "personal_account__identity",
             "institution__identity",
+            "publisher_content_type",
+            "created_by",
         )
         .order_by("-created_at")[:20]
     )
@@ -245,55 +236,64 @@ def activity_feed(request):
     results = []
 
     for activity in activities:
-        if activity.personal_account_id:
-            account = activity.personal_account
+        publisher = activity.publisher
+        author = None
 
-            author = {
-                "id": account.id,
-                "display_name": account.display_name,
-                "username": account.username,
-                "profile_photo": (
-                    account.profile_photo.url
-                    if account.profile_photo
-                    else ""
-                ),
-                "first_name": account.identity.first_name,
-                "last_name": account.identity.last_name,
-                "account_type": "personal",
+        if publisher is not None:
+            model_name = activity.publisher_content_type.model
+            account_types = {
+                "personalaccount": "personal",
+                "institutionprofile": "institution",
+                "professionalaccount": "professional",
             }
+            account_type = account_types.get(model_name)
 
-        elif activity.institution_id:
-            institution = activity.institution
+            if account_type:
+                author = get_activity_account_author(
+                    publisher,
+                    account_type,
+                )
 
-            author = {
-                "id": institution.id,
-                "display_name": institution.institution_name,
-                "username": institution.identity.username,
-                "profile_photo": (
-                    institution.logo.url
-                    if getattr(institution, "logo", None)
-                    else ""
-                ),
-                "first_name": "",
-                "last_name": "",
-                "account_type": "institution",
-            }
+        if author is None and activity.personal_account_id:
+            author = get_activity_account_author(
+                activity.personal_account,
+                "personal",
+            )
+        elif author is None and activity.institution_id:
+            author = get_activity_account_author(
+                activity.institution,
+                "institution",
+            )
 
-        else:
+        if author is None:
             continue
+
+        operator = (
+            get_activity_operator(activity.created_by)
+            if activity.created_by_id
+            else None
+        )
+        author["operator"] = operator
+
+        liked = (
+            ActivityLike.objects.filter(
+                activity=activity,
+                **actor_filter,
+            ).exists()
+            if actor_filter
+            else False
+        )
 
         results.append({
             "id": activity.id,
             "personal_account_id": activity.personal_account_id,
             "institution_id": activity.institution_id,
             "author": author,
+            "operator": operator,
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
-            "liked": ActivityLike.objects.filter(
-                activity=activity,
-                personal_account__identity_id=request.authenticated_identity.id,
-            ).exists(),
+            "liked": liked,
             "like_count": ActivityLike.objects.filter(
                 activity=activity
             ).count(),
@@ -305,9 +305,8 @@ def activity_feed(request):
             "updated_at": activity.updated_at,
         })
 
-    return JsonResponse({
-        "results": results
-    })
+    return JsonResponse({"results": results})
+
 
 @csrf_exempt
 @require_http_methods(["GET", "POST"])
@@ -333,6 +332,8 @@ def activity_comments(request, activity_id):
             "personal_account__identity",
             "institution",
             "institution__identity",
+            "actor_content_type",
+            "created_by",
         ).prefetch_related(
             Prefetch(
                 "replies",
@@ -341,6 +342,8 @@ def activity_comments(request, activity_id):
                     "personal_account__identity",
                     "institution",
                     "institution__identity",
+                    "actor_content_type",
+                    "created_by",
                 ),
             )
         )
@@ -356,6 +359,7 @@ def activity_comments(request, activity_id):
                         "created_at": comment.created_at,
                         "updated_at": comment.updated_at,
                         "author": _serialize_activity_comment_author(comment),
+                        "operator": _serialize_activity_comment_operator(comment),
                         "replies": [
                             {
                                 "id": reply.id,
@@ -365,6 +369,7 @@ def activity_comments(request, activity_id):
                                 "created_at": reply.created_at,
                                 "updated_at": reply.updated_at,
                                 "author": _serialize_activity_comment_author(reply),
+                                "operator": _serialize_activity_comment_operator(reply),
                             }
                             for reply in comment.replies.all()
                         ],
@@ -410,67 +415,32 @@ def activity_comments(request, activity_id):
                 status=404,
             )
 
-    personal_account = (
-        PersonalAccount.objects.filter(
-            identity_id=request.authenticated_identity.id
-        ).first()
-    )
+    identity = request.authenticated_identity
 
-    institution = (
-        InstitutionProfile.objects.filter(
-            identity_id=request.authenticated_identity.id,
-            is_active=True,
-        ).first()
-    )
-
-    if personal_account is None and institution is None:
-        return JsonResponse(
-            {"detail": "Account not found."},
-            status=404,
-        )
+    try:
+        resolved = resolve_active_activity_account(identity)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
 
     comment = ActivityComment.objects.create(
         activity=activity,
-        personal_account=personal_account,
-        institution=institution,
+        **resolved["legacy_fields"],
+        **get_activity_actor_filter(resolved),
+        created_by=identity,
         parent=parent,
         content=content,
     )
 
-    actor_user = request.authenticated_identity
-
     _notify_activity_comment_participants(
         activity=activity,
         comment=comment,
-        actor_user=actor_user,
+        actor_user=identity,
     )
 
-    if personal_account:
-        author = {
-            "id": personal_account.id,
-            "display_name": personal_account.display_name,
-            "username": personal_account.username,
-            "profile_photo": (
-                personal_account.profile_photo.url
-                if personal_account.profile_photo
-                else ""
-            ),
-            "first_name": personal_account.identity.first_name,
-            "last_name": personal_account.identity.last_name,
-        }
-    else:
-        author = {
-            "id": institution.id,
-            "display_name": institution.institution_name,
-            "username": institution.identity.username,
-            "profile_photo": (
-                institution.logo.url
-                if getattr(institution, "logo", None)
-                else ""
-            ),
-            "first_name": "",
-            "last_name": "",
-        }
+    author = get_activity_account_author(
+        resolved["account"],
+        resolved["account_type"],
+    )
 
     return JsonResponse(
         {
@@ -481,6 +451,7 @@ def activity_comments(request, activity_id):
             "created_at": comment.created_at,
             "updated_at": comment.updated_at,
             "author": author,
+            "operator": _serialize_activity_comment_operator(comment),
             "replies": [],
         },
         status=201,
@@ -498,27 +469,22 @@ def activity_like(request, activity_id):
         )
     except Activity.DoesNotExist:
         return JsonResponse(
-            {
-                "detail": "Activity not found."
-            },
+            {"detail": "Activity not found."},
             status=404,
         )
 
+    identity = request.authenticated_identity
+
     try:
-        personal_account = PersonalAccount.objects.get(
-            identity_id=request.authenticated_identity.id
-        )
-    except PersonalAccount.DoesNotExist:
-        return JsonResponse(
-            {
-                "detail": "Personal account not found."
-            },
-            status=404,
-        )
+        resolved = resolve_active_activity_account(identity)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+
+    actor_filter = get_activity_actor_filter(resolved)
 
     like = ActivityLike.objects.filter(
         activity=activity,
-        personal_account=personal_account,
+        **actor_filter,
     ).first()
 
     if like:
@@ -527,7 +493,9 @@ def activity_like(request, activity_id):
     else:
         ActivityLike.objects.create(
             activity=activity,
-            personal_account=personal_account,
+            **actor_filter,
+            personal_account=resolved["legacy_fields"]["personal_account"],
+            created_by=identity,
         )
         liked = True
 
@@ -797,19 +765,33 @@ def institution_activity_create(request):
             status=400,
         )
 
-    try:
-        institution = InstitutionProfile.objects.get(
-            identity_id=request.authenticated_identity.id,
-            is_active=True,
-        )
-    except InstitutionProfile.DoesNotExist:
+    if category not in {
+        choice.value for choice in Activity.ActivityCategory
+    }:
         return JsonResponse(
-            {"detail": "Institution profile not found."},
-            status=404,
+            {"detail": "Invalid activity category."},
+            status=400,
         )
 
+    identity = request.authenticated_identity
+
+    try:
+        resolved = resolve_active_activity_account(identity)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+
+    if resolved["account_type"] != "institution":
+        return JsonResponse(
+            {"detail": "An active primary Institution Account is required."},
+            status=403,
+        )
+
+    institution = resolved["account"]
+
     activity = Activity.objects.create(
-        institution=institution,
+        **resolved["legacy_fields"],
+        **get_activity_publisher_filter(resolved),
+        created_by=identity,
         category=category,
         activity_type=activity_type,
         content=content,
@@ -818,19 +800,13 @@ def institution_activity_create(request):
     return JsonResponse(
         {
             "id": activity.id,
-            "institution_id": institution.id,
-            "author": {
-                "id": institution.id,
-                "display_name": institution.institution_name,
-                "username": institution.identity.username,
-                "profile_photo": (
-                    institution.logo.url
-                    if institution.logo
-                    else ""
-                ),
-                "first_name": "",
-                "last_name": "",
-            },
+            "personal_account_id": activity.personal_account_id,
+            "institution_id": activity.institution_id,
+            "author": get_activity_account_author(
+                institution,
+                resolved["account_type"],
+            ),
+            "operator": get_activity_operator(identity),
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
@@ -848,48 +824,177 @@ def institution_activity_create(request):
 @csrf_exempt
 @require_http_methods(["GET"])
 @require_authentication
+def account_activity_profile_feed(request, account_type, username):
+    account_models = {
+        "personal": PersonalAccount,
+        "professional": ProfessionalAccount,
+        "institution": InstitutionProfile,
+    }
+    account_model = account_models.get(account_type)
+    if account_model is None:
+        return JsonResponse({"detail": "Unsupported account type."}, status=400)
+
+    account_query = account_model.objects.filter(is_active=True)
+    if account_type == "personal":
+        account = account_query.filter(username=username).first()
+    else:
+        account = account_query.select_related("identity").filter(
+            identity__username=username
+        ).first()
+
+    if account is None:
+        return JsonResponse({"detail": "Account not found."}, status=404)
+
+    publisher_content_type = ContentType.objects.get_for_model(
+        account,
+        for_concrete_model=False,
+    )
+
+    try:
+        resolved_actor = resolve_active_activity_account(
+            request.authenticated_identity
+        )
+        actor_filter = get_activity_actor_filter(resolved_actor)
+    except ActivityAccountError:
+        actor_filter = None
+
+    activities = Activity.objects.filter(
+        publisher_content_type=publisher_content_type,
+        publisher_object_id=str(account.pk),
+        is_published=True,
+    ).select_related(
+        "publisher_content_type",
+        "created_by",
+        "personal_account__identity",
+        "institution__identity",
+    ).order_by("-created_at")[:20]
+
+    results = []
+    for activity in activities:
+        author = get_activity_account_author(account, account_type)
+        operator = (
+            get_activity_operator(activity.created_by)
+            if activity.created_by_id
+            else None
+        )
+        author["operator"] = operator
+
+        liked = (
+            ActivityLike.objects.filter(
+                activity=activity,
+                **actor_filter,
+            ).exists()
+            if actor_filter
+            else False
+        )
+
+        results.append({
+            "id": activity.id,
+            "personal_account_id": activity.personal_account_id,
+            "institution_id": activity.institution_id,
+            "author": author,
+            "operator": operator,
+            "category": activity.category,
+            "activity_type": activity.activity_type,
+            "content": activity.content,
+            "liked": liked,
+            "like_count": ActivityLike.objects.filter(activity=activity).count(),
+            "comment_count": ActivityComment.objects.filter(activity=activity).count(),
+            "is_published": activity.is_published,
+            "created_at": activity.created_at,
+            "updated_at": activity.updated_at,
+        })
+
+    return JsonResponse({"results": results})
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+@require_authentication
 def institution_activity_feed(request, username):
+    identity = request.authenticated_identity
+
+    try:
+        resolved_actor = resolve_active_activity_account(identity)
+        actor_filter = get_activity_actor_filter(resolved_actor)
+    except ActivityAccountError:
+        actor_filter = None
+
     activities = Activity.objects.filter(
         institution__identity__username=username,
         institution__is_active=True,
         is_published=True,
     ).select_related(
-        "institution__identity"
-    )[:20]
+        "institution__identity",
+        "publisher_content_type",
+        "created_by",
+    ).order_by("-created_at")[:20]
 
-    return JsonResponse(
-        {
-            "results": [
-                {
-                    "id": activity.id,
-                    "institution_id": activity.institution_id,
-                    "author": {
-                        "id": activity.institution.id,
-                        "display_name": activity.institution.institution_name,
-                        "username": activity.institution.identity.username,
-                        "profile_photo": (
-                            activity.institution.logo.url
-                            if activity.institution.logo
-                            else ""
-                        ),
-                        "first_name": "",
-                        "last_name": "",
-                    },
-                    "category": activity.category,
-                    "activity_type": activity.activity_type,
-                    "content": activity.content,
-                    "liked": False,
-                    "like_count": ActivityLike.objects.filter(
-                        activity=activity
-                    ).count(),
-                    "comment_count": ActivityComment.objects.filter(
-                        activity=activity
-                    ).count(),
-                    "is_published": activity.is_published,
-                    "created_at": activity.created_at,
-                    "updated_at": activity.updated_at,
-                }
-                for activity in activities
-            ]
-        }
-    )
+    results = []
+
+    for activity in activities:
+        publisher = activity.publisher
+        author = None
+
+        if publisher is not None:
+            model_name = activity.publisher_content_type.model
+            account_types = {
+                "personalaccount": "personal",
+                "institutionprofile": "institution",
+                "professionalaccount": "professional",
+            }
+            account_type = account_types.get(model_name)
+
+            if account_type:
+                author = get_activity_account_author(
+                    publisher,
+                    account_type,
+                )
+
+        if author is None and activity.institution_id:
+            author = get_activity_account_author(
+                activity.institution,
+                "institution",
+            )
+
+        if author is None:
+            continue
+
+        operator = (
+            get_activity_operator(activity.created_by)
+            if activity.created_by_id
+            else None
+        )
+        author["operator"] = operator
+
+        liked = (
+            ActivityLike.objects.filter(
+                activity=activity,
+                **actor_filter,
+            ).exists()
+            if actor_filter
+            else False
+        )
+
+        results.append({
+            "id": activity.id,
+            "personal_account_id": activity.personal_account_id,
+            "institution_id": activity.institution_id,
+            "author": author,
+            "operator": operator,
+            "category": activity.category,
+            "activity_type": activity.activity_type,
+            "content": activity.content,
+            "liked": liked,
+            "like_count": ActivityLike.objects.filter(
+                activity=activity
+            ).count(),
+            "comment_count": ActivityComment.objects.filter(
+                activity=activity
+            ).count(),
+            "is_published": activity.is_published,
+            "created_at": activity.created_at,
+            "updated_at": activity.updated_at,
+        })
+
+    return JsonResponse({"results": results})
