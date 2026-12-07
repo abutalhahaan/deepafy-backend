@@ -45,6 +45,11 @@ urlpatterns = [
         name="account-activity-profile-feed",
     ),
     path(
+        "<int:activity_id>/share/",
+        views.activity_share,
+        name="activity-share",
+    ),
+    path(
         "<int:activity_id>/comments/",
         views.activity_comments,
         name="activity-comments",

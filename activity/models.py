@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import Q
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from identity.models import PersonalAccount, UserIdentity
@@ -45,6 +46,14 @@ class Activity(models.Model):
         related_name="created_activities",
     )
 
+    shared_from = models.ForeignKey(
+        "self",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="shares",
+    )
+
     category = models.CharField(
         max_length=30,
         choices=ActivityCategory.choices,
@@ -72,6 +81,17 @@ class Activity(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "shared_from",
+                    "publisher_content_type",
+                    "publisher_object_id",
+                ],
+                condition=Q(shared_from__isnull=False),
+                name="unique_activity_account_share",
+            )
+        ]
 
     def __str__(self):
         return f"{self.personal_account} - {self.activity_type}"

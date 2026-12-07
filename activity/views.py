@@ -1,7 +1,7 @@
 import json
 
 from django.http import JsonResponse
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.db.models import Prefetch
 from django.contrib.contenttypes.models import ContentType
 from django.views.decorators.csrf import csrf_exempt
@@ -210,6 +210,56 @@ def activity_create(request):
     )
 
 
+def _serialize_activity_share_preview(activity):
+    original = activity.shared_from
+    if original is None or not original.is_published:
+        return None
+
+    publisher = original.publisher
+    author = None
+
+    if publisher is not None and original.publisher_content_type_id:
+        account_types = {
+            "personalaccount": "personal",
+            "institutionprofile": "institution",
+            "professionalaccount": "professional",
+        }
+        account_type = account_types.get(original.publisher_content_type.model)
+        if account_type:
+            author = get_activity_account_author(publisher, account_type)
+
+    if author is None and original.personal_account_id:
+        author = get_activity_account_author(original.personal_account, "personal")
+    elif author is None and original.institution_id:
+        author = get_activity_account_author(original.institution, "institution")
+
+    if author is None:
+        return None
+
+    operator = (
+        get_activity_operator(original.created_by)
+        if original.created_by_id
+        else None
+    )
+    author["operator"] = operator
+
+    return {
+        "id": original.id,
+        "author": author,
+        "operator": operator,
+        "category": original.category,
+        "activity_type": original.activity_type,
+        "content": original.content,
+        "created_at": original.created_at,
+        "like_count": ActivityLike.objects.filter(activity=original).count(),
+        "comment_count": ActivityComment.objects.filter(activity=original).count(),
+        "share_count": Activity.objects.filter(
+            shared_from_id=original.id,
+            is_published=True,
+        ).count(),
+    }
+
+
 @csrf_exempt
 @require_http_methods(["GET"])
 @require_authentication
@@ -223,12 +273,16 @@ def activity_feed(request):
         actor_filter = None
 
     activities = (
-        Activity.objects.filter(is_published=True)
+        Activity.objects.filter(is_published=True).exclude(shared_from__isnull=False, shared_from__is_published=False)
         .select_related(
             "personal_account__identity",
             "institution__identity",
             "publisher_content_type",
             "created_by",
+            "shared_from__publisher_content_type",
+            "shared_from__created_by",
+            "shared_from__personal_account__identity",
+            "shared_from__institution__identity",
         )
         .order_by("-created_at")[:20]
     )
@@ -300,6 +354,10 @@ def activity_feed(request):
             "comment_count": ActivityComment.objects.filter(
                 activity=activity
             ).count(),
+            "share_count": Activity.objects.filter(
+                shared_from_id=activity.id, is_published=True
+            ).count(),
+            "shared_from": _serialize_activity_share_preview(activity),
             "is_published": activity.is_published,
             "created_at": activity.created_at,
             "updated_at": activity.updated_at,
@@ -508,6 +566,104 @@ def activity_like(request, activity_id):
             "activity_id": activity.id,
             "liked": liked,
             "like_count": like_count,
+        }
+    )
+
+
+@csrf_exempt
+@require_http_methods(["POST", "DELETE"])
+@require_authentication
+def activity_share(request, activity_id):
+    identity = request.authenticated_identity
+
+    try:
+        resolved = resolve_active_activity_account(identity)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+
+    if request.method == "POST":
+        try:
+            original = Activity.objects.get(
+                id=activity_id,
+                is_published=True,
+            )
+        except Activity.DoesNotExist:
+            return JsonResponse({"detail": "Activity not found."}, status=404)
+
+        try:
+            data = json.loads(request.body or "{}")
+        except json.JSONDecodeError:
+            return JsonResponse({"detail": "Invalid JSON."}, status=400)
+
+        share_note = sanitize_html(str(data.get("content", "")).strip())
+
+        try:
+            with transaction.atomic():
+                shared_activity = Activity.objects.create(
+                    **resolved["legacy_fields"],
+                    **get_activity_publisher_filter(resolved),
+                    created_by=identity,
+                    shared_from=original,
+                    category=original.category,
+                    activity_type="share",
+                    content=share_note,
+                    is_published=True,
+                )
+        except IntegrityError:
+            return JsonResponse(
+                {"detail": "This account has already shared this post."},
+                status=409,
+            )
+
+        return JsonResponse(
+            {
+                "id": shared_activity.id,
+                "activity_id": shared_activity.id,
+                "shared_from_id": original.id,
+                "share_count": Activity.objects.filter(
+                    shared_from=original,
+                    is_published=True,
+                ).count(),
+                "author": get_activity_account_author(
+                    resolved["account"],
+                    resolved["account_type"],
+                ),
+                "operator": get_activity_operator(identity),
+                "content": shared_activity.content,
+            },
+            status=201,
+        )
+
+    try:
+        shared_activity = Activity.objects.get(
+            id=activity_id,
+            shared_from__isnull=False,
+        )
+    except Activity.DoesNotExist:
+        return JsonResponse({"detail": "Shared activity not found."}, status=404)
+
+    publisher_filter = get_activity_publisher_filter(resolved)
+    if (
+        shared_activity.publisher_content_type_id != publisher_filter["publisher_content_type"].id
+        or shared_activity.publisher_object_id != publisher_filter["publisher_object_id"]
+    ):
+        return JsonResponse(
+            {"detail": "You can only delete shares published by your active account."},
+            status=403,
+        )
+
+    original_id = shared_activity.shared_from_id
+    shared_activity.delete()
+
+    return JsonResponse(
+        {
+            "deleted": True,
+            "activity_id": activity_id,
+            "original_activity_id": original_id,
+            "share_count": Activity.objects.filter(
+                shared_from_id=original_id,
+                is_published=True,
+            ).count(),
         }
     )
 
@@ -862,11 +1018,18 @@ def account_activity_profile_feed(request, account_type, username):
         publisher_content_type=publisher_content_type,
         publisher_object_id=str(account.pk),
         is_published=True,
+    ).exclude(
+        shared_from__isnull=False,
+        shared_from__is_published=False,
     ).select_related(
         "publisher_content_type",
         "created_by",
         "personal_account__identity",
         "institution__identity",
+        "shared_from__publisher_content_type",
+        "shared_from__created_by",
+        "shared_from__personal_account__identity",
+        "shared_from__institution__identity",
     ).order_by("-created_at")[:20]
 
     results = []
@@ -900,6 +1063,10 @@ def account_activity_profile_feed(request, account_type, username):
             "liked": liked,
             "like_count": ActivityLike.objects.filter(activity=activity).count(),
             "comment_count": ActivityComment.objects.filter(activity=activity).count(),
+            "share_count": Activity.objects.filter(
+                shared_from_id=activity.id, is_published=True
+            ).count(),
+            "shared_from": _serialize_activity_share_preview(activity),
             "is_published": activity.is_published,
             "created_at": activity.created_at,
             "updated_at": activity.updated_at,
@@ -924,10 +1091,17 @@ def institution_activity_feed(request, username):
         institution__identity__username=username,
         institution__is_active=True,
         is_published=True,
+    ).exclude(
+        shared_from__isnull=False,
+        shared_from__is_published=False,
     ).select_related(
         "institution__identity",
         "publisher_content_type",
         "created_by",
+        "shared_from__publisher_content_type",
+        "shared_from__created_by",
+        "shared_from__personal_account__identity",
+        "shared_from__institution__identity",
     ).order_by("-created_at")[:20]
 
     results = []
@@ -992,6 +1166,10 @@ def institution_activity_feed(request, username):
             "comment_count": ActivityComment.objects.filter(
                 activity=activity
             ).count(),
+            "share_count": Activity.objects.filter(
+                shared_from_id=activity.id, is_published=True
+            ).count(),
+            "shared_from": _serialize_activity_share_preview(activity),
             "is_published": activity.is_published,
             "created_at": activity.created_at,
             "updated_at": activity.updated_at,
