@@ -5,6 +5,7 @@ import secrets
 
 from datetime import timedelta
 
+from django.conf import settings
 from django.contrib.auth.hashers import make_password, check_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
@@ -488,6 +489,8 @@ def verify_reset_location(request):
         status=200,
     )
 
+@csrf_exempt
+@require_http_methods(["POST"])
 def verify_reset_two_factor(request):
     data, error = _read_json(request)
     if error:
