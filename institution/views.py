@@ -5481,6 +5481,7 @@ def institution_attendance_weekly_holidays(request):
             "weekly_holidays": weekly_holidays,
             "student_attendance_enabled": settings_obj.student_attendance_enabled,
             "staff_attendance_enabled": settings_obj.staff_attendance_enabled,
+            "attendance_details_visibility": settings_obj.attendance_details_visibility,
             "default_staff_in_time": (
                 settings_obj.default_staff_in_time.strftime("%H:%M")
                 if settings_obj.default_staff_in_time
@@ -5546,6 +5547,27 @@ def institution_attendance_weekly_holidays(request):
         settings_obj.staff_attendance_enabled = enabled
         update_fields.append("staff_attendance_enabled")
 
+    if "attendance_details_visibility" in request.data:
+        visibility = request.data.get("attendance_details_visibility")
+        allowed_visibility = {
+            choice[0]
+            for choice in InstitutionAttendanceSettings.ATTENDANCE_DETAILS_VISIBILITY_CHOICES
+        }
+
+        if visibility not in allowed_visibility:
+            return Response(
+                {
+                    "detail": (
+                        "attendance_details_visibility must be PUBLIC, "
+                        "OWNER_ONLY, or ADMIN_ONLY."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        settings_obj.attendance_details_visibility = visibility
+        update_fields.append("attendance_details_visibility")
+
     if "default_staff_in_time" in request.data:
         from datetime import datetime
 
@@ -5578,6 +5600,7 @@ def institution_attendance_weekly_holidays(request):
         "weekly_holidays": weekly_holidays,
         "student_attendance_enabled": settings_obj.student_attendance_enabled,
         "staff_attendance_enabled": settings_obj.staff_attendance_enabled,
+        "attendance_details_visibility": settings_obj.attendance_details_visibility,
         "default_staff_in_time": (
             settings_obj.default_staff_in_time.strftime("%H:%M")
             if settings_obj.default_staff_in_time
@@ -11872,6 +11895,11 @@ def institution_attendance_weekly_holidays_public(request, username):
 
         return Response({
             "weekly_holidays": weekly_holidays,
+            "attendance_details_visibility": (
+                settings_obj.attendance_details_visibility
+                if settings_obj
+                else InstitutionAttendanceSettings.ATTENDANCE_DETAILS_PUBLIC
+            ),
         })
 
     weekly_holidays = request.data.get("weekly_holidays")
@@ -11903,6 +11931,277 @@ def institution_attendance_weekly_holidays_public(request, username):
 
     return Response({
         "weekly_holidays": weekly_holidays,
+    })
+
+
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([AllowAny])
+def institution_attendance_details_public(request, username):
+    """
+    Return person-level attendance records subject to institution visibility.
+    """
+    from datetime import date as date_type
+
+    institution = InstitutionProfile.objects.filter(
+        identity__username=username,
+        is_active=True,
+    ).first()
+
+    if institution is None:
+        return Response(
+            {"detail": "Institution profile not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    settings_obj = InstitutionAttendanceSettings.objects.filter(
+        institution=institution,
+    ).first()
+
+    visibility = (
+        settings_obj.attendance_details_visibility
+        if settings_obj
+        else InstitutionAttendanceSettings.ATTENDANCE_DETAILS_PUBLIC
+    )
+
+    user = request.user
+    authenticated = bool(user and user.is_authenticated)
+
+    is_owner = authenticated and InstitutionProfile.objects.filter(
+        identity=user,
+        id=institution.id,
+        is_active=True,
+    ).exists()
+
+    is_admin = False
+    if authenticated and not is_owner:
+        is_admin = InstitutionDepartmentAdmin.objects.filter(
+            institution=institution,
+            identity=user,
+            is_active=True,
+            department__is_active=True,
+        ).exists()
+
+    if visibility == InstitutionAttendanceSettings.ATTENDANCE_DETAILS_OWNER_ONLY:
+        if not is_owner:
+            return Response(
+                {"detail": "Attendance details are restricted to the institution owner."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    elif visibility == InstitutionAttendanceSettings.ATTENDANCE_DETAILS_ADMIN_ONLY:
+        if not (is_owner or is_admin):
+            return Response(
+                {"detail": "Attendance details are restricted to the institution owner and department admins."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    category = request.query_params.get("category", "").strip().lower()
+    attendance_status = request.query_params.get("status", "").strip().upper()
+
+    if category not in {"students", "teachers", "staff"}:
+        return Response(
+            {"detail": "category must be students, teachers, or staff."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if attendance_status not in {"", "ALL", "P", "L", "A"}:
+        return Response(
+            {"detail": "status must be ALL, P, L, or A."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    raw_date = request.query_params.get("date")
+    try:
+        attendance_date = (
+            date_type.fromisoformat(raw_date)
+            if raw_date
+            else timezone.localdate()
+        )
+    except (TypeError, ValueError):
+        return Response(
+            {"detail": "date must use YYYY-MM-DD format."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        page = max(1, int(request.query_params.get("page", "1")))
+        page_size = min(
+            100,
+            max(1, int(request.query_params.get("page_size", "20"))),
+        )
+    except (TypeError, ValueError):
+        return Response(
+            {"detail": "page and page_size must be integers."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    search = request.query_params.get("search", "").strip()
+    class_name = request.query_params.get("class_name", "").strip()
+    section = request.query_params.get("section", "").strip()
+
+    if category == "students":
+        if not settings_obj or not settings_obj.student_attendance_enabled:
+            return Response({
+                "available": False,
+                "detail": (
+                    "Individual student attendance details are unavailable "
+                    "because Student Attendance Integration is OFF."
+                ),
+                "category": category,
+                "date": attendance_date.isoformat(),
+                "count": 0,
+                "results": [],
+                "page": page,
+                "page_size": page_size,
+            })
+
+        records = StudentAttendance.objects.filter(
+            enrollment__institution=institution,
+            date=attendance_date,
+        )
+        if attendance_status in {"P", "L", "A"}:
+            records = records.filter(status=attendance_status)
+
+        records = records.select_related(
+            "enrollment",
+            "enrollment__student",
+        ).order_by(
+            "enrollment__class_name",
+            "enrollment__section",
+            "enrollment__roll",
+            "enrollment__student__name",
+        )
+
+        if class_name:
+            records = records.filter(enrollment__class_name=class_name)
+
+        if section:
+            records = records.filter(enrollment__section=section)
+
+        if search:
+            records = records.filter(
+                Q(enrollment__student__name__icontains=search)
+                | Q(enrollment__student__global_student_id__icontains=search)
+                | Q(enrollment__roll__icontains=search)
+            )
+
+        count = records.count()
+        start = (page - 1) * page_size
+
+        results = [
+            {
+                "id": record.id,
+                "person_id": record.enrollment.student_id,
+                "name": record.enrollment.student.name,
+                "global_student_id": record.enrollment.student.global_student_id,
+                "class_name": record.enrollment.class_name,
+                "section": record.enrollment.section,
+                "roll": record.enrollment.roll,
+                "status": record.status,
+            }
+            for record in records[start:start + page_size]
+        ]
+
+    else:
+        if not settings_obj or not settings_obj.staff_attendance_enabled:
+            return Response({
+                "available": False,
+                "detail": (
+                    "Individual teacher/staff attendance details are unavailable "
+                    "because Staff Attendance Integration is OFF."
+                ),
+                "category": category,
+                "date": attendance_date.isoformat(),
+                "count": 0,
+                "results": [],
+                "page": page,
+                "page_size": page_size,
+            })
+
+        person_type = "TEACHER" if category == "teachers" else "STAFF"
+
+        records = InstitutionStaffAttendance.objects.filter(
+            date=attendance_date,
+        )
+        if attendance_status in {"P", "L", "A"}:
+            records = records.filter(status=attendance_status)
+
+        records = records.filter(
+            Q(staff_service__institution=institution)
+            | Q(unclaimed_person__institution=institution)
+        ).filter(
+            Q(staff_service__person_type=person_type)
+            | Q(unclaimed_person__person_type=person_type)
+        ).select_related(
+            "staff_service__identity",
+            "unclaimed_person",
+        ).order_by("id")
+
+        if search:
+            records = records.filter(
+                Q(staff_service__identity__first_name__icontains=search)
+                | Q(staff_service__identity__last_name__icontains=search)
+                | Q(staff_service__identity__username__icontains=search)
+                | Q(staff_service__designation__icontains=search)
+                | Q(staff_service__department__icontains=search)
+                | Q(unclaimed_person__full_name__icontains=search)
+                | Q(unclaimed_person__designation__icontains=search)
+                | Q(unclaimed_person__department__icontains=search)
+            )
+
+        count = records.count()
+        start = (page - 1) * page_size
+        results = []
+
+        for record in records[start:start + page_size]:
+            if record.staff_service_id:
+                service = record.staff_service
+                identity = service.identity
+                name = " ".join(
+                    part for part in [
+                        identity.first_name,
+                        identity.last_name,
+                    ] if part
+                ) or identity.username
+
+                designation = service.designation
+                department = service.department
+            elif record.unclaimed_person_id:
+                person = record.unclaimed_person
+                name = person.full_name
+                designation = person.designation
+                department = person.department
+            else:
+                continue
+
+            results.append({
+                "id": record.id,
+                "person_id": (
+                    f"service-{record.staff_service_id}"
+                    if record.staff_service_id
+                    else f"unclaimed-{record.unclaimed_person_id}"
+                ),
+                "name": name,
+                "username": (
+                    identity.username if record.staff_service_id else None
+                ),
+                "designation": designation,
+                "department": department,
+                "status": record.status,
+            })
+
+    return Response({
+        "available": True,
+        "category": category,
+        "date": attendance_date.isoformat(),
+        "status": attendance_status,
+        "count": count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (count + page_size - 1) // page_size,
+        "results": results,
     })
 
 
