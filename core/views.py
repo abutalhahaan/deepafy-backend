@@ -38,7 +38,8 @@ from core.services.animation import (
     validate_animation_settings,
     validate_component_overrides,
 )
-from identity.permissions import get_authenticated_identity, get_current_account_type
+from identity.permissions import get_authenticated_identity
+from identity.workspace_context import resolve_active_workspace
 from notifications.services import create_notification
 
 
@@ -365,7 +366,7 @@ def update_feature_access(request, feature_key, account_type):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def start_feature_trial(request, feature_key):
-    feature, current_account_type, error = get_current_feature(
+    feature, current_account_type, error, error_status = get_current_feature(
         request,
         feature_key,
     )
@@ -381,7 +382,7 @@ def start_feature_trial(request, feature_key):
                     else None
                 ),
             },
-            status=400 if current_account_type is None else 404,
+            status=error_status or 400,
         )
 
     if feature.access_level != "premium":
@@ -407,12 +408,7 @@ def start_feature_trial(request, feature_key):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def check_feature_access(request, feature_key):
-    account_type = request.query_params.get("account_type")
-    access = get_feature_access(
-        request,
-        feature_key,
-        account_type=account_type,
-    )
+    access = get_feature_access(request, feature_key)
 
     if access["access"] == "error":
         return Response(
@@ -421,7 +417,7 @@ def check_feature_access(request, feature_key):
                 "feature_key": access["feature_key"],
                 "account_type": access["account_type"],
             },
-            status=400,
+            status=access.get("status_code") or 400,
         )
 
     return Response(access)
@@ -1509,7 +1505,10 @@ def dmail_mailbox_move(request, message_id):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -1575,7 +1574,10 @@ def dmail_inbox(request):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -1644,7 +1646,10 @@ def dmail_mailbox_list(request):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -1730,7 +1735,10 @@ def dmail_send(request):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -1869,7 +1877,10 @@ def dmail_reply(request, message_id):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2017,7 +2028,10 @@ def dmail_thread(request, message_id):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2107,7 +2121,10 @@ def dmail_sent(request):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2184,7 +2201,10 @@ def dmail_draft_save(request):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2274,7 +2294,10 @@ def dmail_draft_list(request):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2349,7 +2372,10 @@ def dmail_draft_update(request, draft_id):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2464,7 +2490,10 @@ def dmail_draft_delete(request, draft_id):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2522,7 +2551,10 @@ def dmail_draft_send(request, draft_id):
             status=401,
         )
 
-    account_type = get_current_account_type(request)
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account_type is None:
         return Response(
@@ -2825,7 +2857,10 @@ def animation_registry_list(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def animation_user_settings(request):
-    account = get_current_account_type(request)
+    account, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account is None:
         return Response({"detail": "Active account type not found."}, status=400)
@@ -2886,7 +2921,10 @@ def animation_user_settings(request):
 @api_view(["PATCH"])
 @permission_classes([IsAuthenticated])
 def animation_user_preferences_update(request):
-    account = get_current_account_type(request)
+    account, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
 
     if account is None:
         return Response({"detail": "Active account type not found."}, status=400)

@@ -8,6 +8,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from identity.models import PersonalAccount, ProfessionalAccount
+from identity.workspace_context import resolve_active_workspace
 from institution.models import InstitutionProfile
 from identity.permissions import (
     is_owner,
@@ -171,7 +172,7 @@ def activity_create(request):
     identity = request.authenticated_identity
 
     try:
-        resolved = resolve_active_activity_account(identity)
+        resolved = resolve_active_activity_account(request)
     except ActivityAccountError as exc:
         return JsonResponse({"detail": str(exc)}, status=403)
 
@@ -267,7 +268,7 @@ def activity_feed(request):
     identity = request.authenticated_identity
 
     try:
-        resolved_actor = resolve_active_activity_account(identity)
+        resolved_actor = resolve_active_activity_account(request)
         actor_filter = get_activity_actor_filter(resolved_actor)
     except ActivityAccountError:
         actor_filter = None
@@ -476,7 +477,7 @@ def activity_comments(request, activity_id):
     identity = request.authenticated_identity
 
     try:
-        resolved = resolve_active_activity_account(identity)
+        resolved = resolve_active_activity_account(request)
     except ActivityAccountError as exc:
         return JsonResponse({"detail": str(exc)}, status=403)
 
@@ -534,7 +535,7 @@ def activity_like(request, activity_id):
     identity = request.authenticated_identity
 
     try:
-        resolved = resolve_active_activity_account(identity)
+        resolved = resolve_active_activity_account(request)
     except ActivityAccountError as exc:
         return JsonResponse({"detail": str(exc)}, status=403)
 
@@ -577,7 +578,7 @@ def activity_share(request, activity_id):
     identity = request.authenticated_identity
 
     try:
-        resolved = resolve_active_activity_account(identity)
+        resolved = resolve_active_activity_account(request)
     except ActivityAccountError as exc:
         return JsonResponse({"detail": str(exc)}, status=403)
 
@@ -672,19 +673,12 @@ def activity_share(request, activity_id):
 @require_http_methods(["GET"])
 @require_authentication
 def activity_appearance(request):
-    try:
-        personal_account = PersonalAccount.objects.get(
-            identity_id=request.authenticated_identity.id,
-            is_active=True,
-        )
-    except PersonalAccount.DoesNotExist:
-        return JsonResponse(
-            {"detail": "Personal account not found."},
-            status=404,
-        )
+    workspace, error = resolve_active_workspace(request)
+    if error:
+        return error
 
     appearance = ActivityAppearance.objects.filter(
-        personal_account=personal_account,
+        account_type=workspace,
     ).first()
 
     default_appearance = _get_activity_default_appearance()
@@ -710,6 +704,7 @@ def activity_appearance(request):
         appearance_id = appearance.id
         created_at = appearance.created_at
         updated_at = appearance.updated_at
+        personal_account_id = appearance.personal_account_id
     else:
         background_color = (
             default_appearance.background_color
@@ -724,29 +719,34 @@ def activity_appearance(request):
         appearance_id = None
         created_at = None
         updated_at = None
+        personal_account_id = None
 
-    return JsonResponse(
-        {
-            "id": appearance_id,
-            "personal_account_id": personal_account.id,
-            "background_color": background_color,
-            "wallpaper": wallpaper,
-            "created_at": created_at,
-            "updated_at": updated_at,
-        }
-    )
+    return JsonResponse({
+        "id": appearance_id,
+        "personal_account_id": personal_account_id,
+        "account_type_id": workspace.id,
+        "account_type": workspace.account_type,
+        "background_color": background_color,
+        "wallpaper": wallpaper,
+        "created_at": created_at,
+        "updated_at": updated_at,
+    })
 
 
 @csrf_exempt
 @require_http_methods(["PUT"])
 @require_authentication
 def activity_background_color_update(request):
-    access = get_feature_access(request, "activity_background_color")
+    workspace, error = resolve_active_workspace(request)
+    if error:
+        return error
+
+    access = get_feature_access(request, "activity_background_color", workspace=workspace)
 
     if access["access"] == "error":
         return JsonResponse(
             {"detail": access["detail"]},
-            status=400,
+            status=access.get("status_code") or 400,
         )
 
     if access["access"] == "locked":
@@ -761,14 +761,9 @@ def activity_background_color_update(request):
     try:
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
-        return JsonResponse(
-            {"detail": "Invalid JSON."},
-            status=400,
-        )
+        return JsonResponse({"detail": "Invalid JSON."}, status=400)
 
-    background_color = str(
-        data.get("background_color", "")
-    ).strip()
+    background_color = str(data.get("background_color", "")).strip()
 
     if not background_color:
         return JsonResponse(
@@ -790,49 +785,38 @@ def activity_background_color_update(request):
             status=400,
         )
 
-    try:
-        personal_account = PersonalAccount.objects.get(
-            identity_id=request.authenticated_identity.id,
-            is_active=True,
-        )
-    except PersonalAccount.DoesNotExist:
-        return JsonResponse(
-            {"detail": "Personal account not found."},
-            status=404,
-        )
-
     appearance, _ = ActivityAppearance.objects.get_or_create(
-        personal_account=personal_account,
+        account_type=workspace,
     )
 
     appearance.background_color = background_color.upper()
     appearance.save(update_fields=["background_color", "updated_at"])
 
-    return JsonResponse(
-        {
-            "id": appearance.id,
-            "personal_account_id": appearance.personal_account_id,
-            "background_color": appearance.background_color,
-            "wallpaper": (
-                appearance.wallpaper.url
-                if appearance.wallpaper
-                else ""
-            ),
-            "updated_at": appearance.updated_at,
-        }
-    )
+    return JsonResponse({
+        "id": appearance.id,
+        "personal_account_id": appearance.personal_account_id,
+        "account_type_id": workspace.id,
+        "account_type": workspace.account_type,
+        "background_color": appearance.background_color,
+        "wallpaper": appearance.wallpaper.url if appearance.wallpaper else "",
+        "updated_at": appearance.updated_at,
+    })
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
 @require_authentication
 def activity_wallpaper_update(request):
-    access = get_feature_access(request, "activity_wallpaper")
+    workspace, error = resolve_active_workspace(request)
+    if error:
+        return error
+
+    access = get_feature_access(request, "activity_wallpaper", workspace=workspace)
 
     if access["access"] == "error":
         return JsonResponse(
             {"detail": access["detail"]},
-            status=400,
+            status=access.get("status_code") or 400,
         )
 
     if access["access"] == "locked":
@@ -844,24 +828,11 @@ def activity_wallpaper_update(request):
             status=403,
         )
 
-    try:
-        personal_account = PersonalAccount.objects.get(
-            identity_id=request.authenticated_identity.id,
-            is_active=True,
-        )
-    except PersonalAccount.DoesNotExist:
-        return JsonResponse(
-            {"detail": "Personal account not found."},
-            status=404,
-        )
-
     if "wallpaper" not in request.FILES:
         return JsonResponse(
             {"detail": "wallpaper is required."},
             status=400,
         )
-
-    old_wallpaper = None
 
     try:
         processed_wallpaper = process_image(
@@ -869,17 +840,13 @@ def activity_wallpaper_update(request):
             preset="background",
         )
     except ValueError as error:
-        return JsonResponse(
-            {"detail": str(error)},
-            status=400,
-        )
+        return JsonResponse({"detail": str(error)}, status=400)
 
     appearance, _ = ActivityAppearance.objects.get_or_create(
-        personal_account=personal_account,
+        account_type=workspace,
     )
 
-    if appearance.wallpaper:
-        old_wallpaper = appearance.wallpaper.name
+    old_wallpaper = appearance.wallpaper.name if appearance.wallpaper else None
 
     appearance.wallpaper = processed_wallpaper
     appearance.save(update_fields=["wallpaper", "updated_at"])
@@ -887,19 +854,15 @@ def activity_wallpaper_update(request):
     if old_wallpaper:
         appearance.wallpaper.storage.delete(old_wallpaper)
 
-    return JsonResponse(
-        {
-            "id": appearance.id,
-            "personal_account_id": appearance.personal_account_id,
-            "background_color": appearance.background_color,
-            "wallpaper": (
-                appearance.wallpaper.url
-                if appearance.wallpaper
-                else ""
-            ),
-            "updated_at": appearance.updated_at,
-        }
-    )
+    return JsonResponse({
+        "id": appearance.id,
+        "personal_account_id": appearance.personal_account_id,
+        "account_type_id": workspace.id,
+        "account_type": workspace.account_type,
+        "background_color": appearance.background_color,
+        "wallpaper": appearance.wallpaper.url if appearance.wallpaper else "",
+        "updated_at": appearance.updated_at,
+    })
 
 
 @csrf_exempt
@@ -932,7 +895,7 @@ def institution_activity_create(request):
     identity = request.authenticated_identity
 
     try:
-        resolved = resolve_active_activity_account(identity)
+        resolved = resolve_active_activity_account(request)
     except ActivityAccountError as exc:
         return JsonResponse({"detail": str(exc)}, status=403)
 
@@ -1007,9 +970,7 @@ def account_activity_profile_feed(request, account_type, username):
     )
 
     try:
-        resolved_actor = resolve_active_activity_account(
-            request.authenticated_identity
-        )
+        resolved_actor = resolve_active_activity_account(request)
         actor_filter = get_activity_actor_filter(resolved_actor)
     except ActivityAccountError:
         actor_filter = None
@@ -1082,7 +1043,7 @@ def institution_activity_feed(request, username):
     identity = request.authenticated_identity
 
     try:
-        resolved_actor = resolve_active_activity_account(identity)
+        resolved_actor = resolve_active_activity_account(request)
         actor_filter = get_activity_actor_filter(resolved_actor)
     except ActivityAccountError:
         actor_filter = None

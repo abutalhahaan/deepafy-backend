@@ -12,21 +12,23 @@ class ActivityAccountError(Exception):
     pass
 
 
-def resolve_active_activity_account(identity):
-    account_type = (
-        AccountType.objects
-        .filter(
-            identity=identity,
-            is_active=True,
-            is_primary=True,
-        )
-        .first()
-    )
+def resolve_active_activity_account(request):
+    import json
+    from identity.workspace_context import resolve_active_workspace
 
-    if account_type is None:
-        raise ActivityAccountError(
-            "No active primary account is available."
-        )
+    workspace, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        try:
+            detail = json.loads(workspace_error.content.decode()).get(
+                "detail", "The active workspace is unavailable."
+            )
+        except (ValueError, AttributeError):
+            detail = "The active workspace is unavailable."
+        raise ActivityAccountError(detail)
+
+    identity = workspace.identity
+    account_type = workspace.account_type
 
     account = None
     legacy_fields = {
@@ -34,37 +36,35 @@ def resolve_active_activity_account(identity):
         "institution": None,
     }
 
-    if account_type.account_type == AccountType.Type.PERSONAL:
+    if account_type == AccountType.Type.PERSONAL:
         account = PersonalAccount.objects.filter(
             identity=identity,
             is_active=True,
         ).first()
-
         legacy_fields["personal_account"] = account
 
-    elif account_type.account_type == AccountType.Type.PROFESSIONAL:
+    elif account_type == AccountType.Type.PROFESSIONAL:
         account = ProfessionalAccount.objects.filter(
             identity=identity,
             is_active=True,
         ).first()
 
-    elif account_type.account_type == AccountType.Type.INSTITUTION:
+    elif account_type == AccountType.Type.INSTITUTION:
         account = InstitutionProfile.objects.filter(
             identity=identity,
             is_active=True,
         ).first()
-
         legacy_fields["institution"] = account
 
-    elif account_type.account_type == AccountType.Type.COMPANY:
+    elif account_type == AccountType.Type.COMPANY:
         raise ActivityAccountError(
-            "Company account selection and membership verification "
-            "are required before using Activity."
+            "Company Activity is unavailable until company membership "
+            "verification is implemented."
         )
 
     if account is None:
         raise ActivityAccountError(
-            "The active account profile was not found."
+            "The active workspace profile was not found."
         )
 
     content_type = ContentType.objects.get_for_model(
@@ -73,7 +73,7 @@ def resolve_active_activity_account(identity):
     )
 
     return {
-        "account_type": account_type.account_type,
+        "account_type": account_type,
         "account": account,
         "content_type": content_type,
         "object_id": str(account.pk),

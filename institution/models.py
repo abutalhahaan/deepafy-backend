@@ -655,6 +655,7 @@ class UnclaimedPerson(models.Model):
         blank=True,
     )
 
+    person_type = models.CharField(max_length=10, choices=[('TEACHER', 'Teacher'), ('STAFF', 'Staff')], null=True, blank=True)
     designation = models.CharField(max_length=255)
     department = models.CharField(max_length=255, blank=True)
     employment_type = models.CharField(max_length=100, blank=True)
@@ -776,6 +777,8 @@ class InstitutionStaffService(models.Model):
         blank=True,
     )
 
+    person_type = models.CharField(max_length=10, choices=[('TEACHER', 'Teacher'), ('STAFF', 'Staff')], null=True, blank=True)
+
     designation = models.CharField(
         max_length=255,
     )
@@ -895,6 +898,8 @@ class InstitutionStaffAttendance(models.Model):
     )
 
     date = models.DateField()
+
+    check_in_time = models.DateTimeField(null=True, blank=True)
 
     status = models.CharField(
         max_length=1,
@@ -1159,6 +1164,16 @@ class InstitutionAttendanceSettings(models.Model):
         default=list,
         blank=True,
     )
+
+    student_attendance_enabled = models.BooleanField(
+        default=False,
+    )
+
+    staff_attendance_enabled = models.BooleanField(
+        default=False,
+    )
+
+    default_staff_in_time = models.TimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(
         auto_now_add=True,
@@ -1647,6 +1662,7 @@ class InstitutionDepartmentSettings(models.Model):
     can_manage_exam_types = models.BooleanField(default=False)
     can_manage_exams = models.BooleanField(default=False)
     can_manage_academic_periods = models.BooleanField(default=False)
+    staff_in_time = models.TimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

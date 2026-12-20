@@ -568,6 +568,7 @@ def institution_my_department_access(request):
         ).exists()
     ]
 
+
     if request.method == "GET":
         return Response({
             "results": [
@@ -1561,6 +1562,7 @@ def institution_staff_services(request):
                     )
                 ],
                 "designation": service.designation,
+                "person_type": service.person_type,
                 "department": service.department,
                 "employment_type": service.employment_type,
                 "joining_date": service.joining_date,
@@ -1627,6 +1629,12 @@ def institution_staff_services(request):
                     {"detail": "You do not have permission to manage staff in this department."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
+
+        if "person_type" in data:
+            person_type = str(data.get("person_type") or "").strip().upper()
+            if person_type not in {"TEACHER", "STAFF"}:
+                return Response({"detail": "person_type must be TEACHER or STAFF."}, status=status.HTTP_400_BAD_REQUEST)
+            service.person_type = person_type
 
         allowed_fields = (
             "designation", "department", "employment_type",
@@ -1697,6 +1705,7 @@ def institution_staff_services(request):
             "identity_id": service.identity_id,
             "username": service.identity.username,
             "designation": service.designation,
+                "person_type": service.person_type,
             "department": service.department,
             "employment_type": service.employment_type,
             "joining_date": service.joining_date,
@@ -1737,6 +1746,10 @@ def institution_staff_services(request):
             {"detail": "Deepafy Identity not found."},
             status=status.HTTP_404_NOT_FOUND,
         )
+
+    person_type = str(data.get("person_type") or "").strip().upper()
+    if person_type not in {"TEACHER", "STAFF"}:
+        return Response({"detail": "Select a valid person_type: TEACHER or STAFF."}, status=status.HTTP_400_BAD_REQUEST)
 
     designation = str(
         data.get("designation") or ""
@@ -1859,6 +1872,7 @@ def institution_staff_services(request):
     service = InstitutionStaffService.objects.create(
         institution=profile,
         identity=identity,
+        person_type=person_type,
         designation=designation,
         department=str(
             data.get("department") or ""
@@ -1886,6 +1900,7 @@ def institution_staff_services(request):
             "first_name": identity.first_name,
             "last_name": identity.last_name,
             "designation": service.designation,
+                "person_type": service.person_type,
             "department": service.department,
             "employment_type": service.employment_type,
             "joining_date": service.joining_date,
@@ -1956,6 +1971,7 @@ def institution_unclaimed_staff(request):
                     else None
                 ),
                 "designation": person.designation,
+                "person_type": person.person_type,
                 "department": person.department,
                 "employment_type": person.employment_type,
                 "joining_date": person.joining_date,
@@ -2023,6 +2039,12 @@ def institution_unclaimed_staff(request):
                     {"detail": "You do not have permission to manage staff in this department."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
+
+        if "person_type" in data:
+            person_type = str(data.get("person_type") or "").strip().upper()
+            if person_type not in {"TEACHER", "STAFF"}:
+                return Response({"detail": "person_type must be TEACHER or STAFF."}, status=status.HTTP_400_BAD_REQUEST)
+            person.person_type = person_type
 
         allowed_fields = (
             "full_name", "designation", "department", "employment_type",
@@ -2111,6 +2133,7 @@ def institution_unclaimed_staff(request):
             "id": person.id,
             "full_name": person.full_name,
             "designation": person.designation,
+                "person_type": person.person_type,
             "department": person.department,
             "employment_type": person.employment_type,
             "joining_date": person.joining_date,
@@ -2134,6 +2157,9 @@ def institution_unclaimed_staff(request):
         )
 
     full_name = str(data.get("full_name") or "").strip()
+    person_type = str(data.get("person_type") or "").strip().upper()
+    if person_type not in {"TEACHER", "STAFF"}:
+        return Response({"detail": "Select a valid person_type: TEACHER or STAFF."}, status=status.HTTP_400_BAD_REQUEST)
     designation = str(data.get("designation") or "").strip()
     joining_date = data.get("joining_date")
 
@@ -2206,6 +2232,7 @@ def institution_unclaimed_staff(request):
         institution=profile,
         full_name=full_name,
         profile_photo=profile_photo,
+        person_type=person_type,
         designation=designation,
         department=str(data.get("department") or "").strip(),
         employment_type=str(
@@ -2276,6 +2303,7 @@ def institution_unclaimed_staff(request):
                 else None
             ),
             "designation": person.designation,
+                "person_type": person.person_type,
             "department": person.department,
             "employment_type": person.employment_type,
             "joining_date": person.joining_date,
@@ -2741,6 +2769,25 @@ def serialize_institution_tab_backgrounds(request, backgrounds):
     return serialized
 
 
+def feature_access_error(access, feature_label):
+    if access["access"] == "error":
+        return Response(
+            {
+                "detail": access["detail"],
+                "feature_key": access["feature_key"],
+            },
+            status=access.get("status_code") or 400,
+        )
+
+    if access["access"] == "locked":
+        return Response(
+            {"detail": f"Premium access required for {feature_label}."},
+            status=403,
+        )
+
+    return None
+
+
 @api_view(["GET", "PUT"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
@@ -2790,11 +2837,9 @@ def institution_appearance_update(request):
                 "institution_background_color",
                 account_type="institution",
             )
-            if color_access["access"] not in ["free", "premium", "trial"]:
-                return Response(
-                    {"detail": "Premium access required for Background Color."},
-                    status=403,
-                )
+            access_error = feature_access_error(color_access, "Background Color")
+            if access_error:
+                return access_error
 
             if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(tab_color)):
                 return Response(
@@ -2828,11 +2873,9 @@ def institution_appearance_update(request):
                 "institution_background_image",
                 account_type="institution",
             )
-            if image_access["access"] not in ["free", "premium", "trial"]:
-                return Response(
-                    {"detail": "Premium access required for Background Image."},
-                    status=403,
-                )
+            access_error = feature_access_error(image_access, "Background Image")
+            if access_error:
+                return access_error
 
             try:
                 processed_image = process_image(tab_image, preset="background")
@@ -2894,21 +2937,18 @@ def institution_appearance_update(request):
             return Response({"detail": "Background image transparency must be between 0 and 100."}, status=400)
         profile.background_image_opacity = opacity_value
 
+    color_access_error = feature_access_error(color_access, "Background Color")
+    if color_access_error and background_color is not None:
+        return color_access_error
+
     if background_color is not None:
-        if color_access["access"] not in ["free", "premium", "trial"]:
-            return Response(
-                {"detail": "Premium access required for Background Color."},
-                status=403,
-            )
 
         profile.background_color = background_color
 
     if "background_image" in request.FILES:
-        if image_access["access"] not in ["free", "premium", "trial"]:
-            return Response(
-                {"detail": "Premium access required for Background Image."},
-                status=403,
-            )
+        image_access_error = feature_access_error(image_access, "Background Image")
+        if image_access_error:
+            return image_access_error
 
         profile.background_image = request.FILES["background_image"]
 
@@ -4671,13 +4711,22 @@ def institution_academic_summary(request, username):
 @permission_classes([AllowAny])
 def institution_academic_overview(request, username):
     """
-    Public academic overview for the institution homepage.
-
-    Returns the latest saved academic record for:
-    - Students
-    - Teachers
-    - Staff
+    Public institution overview statistics.
+    Always returns today's data for Students, Teachers and Staff.
+    Attendance integrations use their existing attendance records
+    as the single source of truth.
     """
+    from django.db.models import Q
+    from django.utils import timezone
+    from .models import (
+        InstitutionAcademicData,
+        InstitutionAttendanceSettings,
+        InstitutionStaffAttendance,
+        InstitutionStaffService,
+        StudentAttendance,
+        StudentEnrollment,
+        UnclaimedPerson,
+    )
 
     try:
         profile = InstitutionProfile.objects.get(
@@ -4691,47 +4740,150 @@ def institution_academic_overview(request, username):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    categories = ["Students", "Teachers", "Staff"]
+    today = timezone.localdate()
 
-    latest_records = {}
+    settings_obj = InstitutionAttendanceSettings.objects.filter(
+        institution=profile,
+    ).first()
 
-    for category in categories:
-        record = (
-            InstitutionAcademicData.objects
-            .filter(
-                institution=profile,
-                category=category,
-            )
-            .order_by("-date", "-updated_at")
-            .first()
+    student_integration_enabled = bool(
+        settings_obj and settings_obj.student_attendance_enabled
+    )
+    staff_integration_enabled = bool(
+        settings_obj and settings_obj.staff_attendance_enabled
+    )
+
+    def empty_metrics():
+        return {
+            "total": 0,
+            "male": 0,
+            "female": 0,
+            "present": 0,
+            "leave": 0,
+            "absent": 0,
+            "attendance_rate": 0,
+            "date": today.isoformat(),
+        }
+
+    def finalize_metrics(metrics):
+        metrics["attendance_rate"] = (
+            round((metrics["present"] / metrics["total"]) * 100, 1)
+            if metrics["total"] > 0 else 0
         )
+        metrics["date"] = today.isoformat()
+        return metrics
+
+    def manual_metrics(category):
+        record = InstitutionAcademicData.objects.filter(
+            institution=profile,
+            category__iexact=category,
+            date=today,
+        ).first()
 
         if record is None:
-            latest_records[category] = None
-            continue
+            return empty_metrics()
 
-        attendance_rate = (
-            round((record.present / record.total) * 100, 1)
-            if record.total > 0
-            else 0
-        )
-
-        latest_records[category] = {
+        return finalize_metrics({
             "total": record.total,
             "male": record.male,
             "female": record.female,
             "present": record.present,
             "leave": record.leave,
             "absent": record.absent,
-            "attendance_rate": attendance_rate,
-            "date": record.date.isoformat(),
+        })
+
+    def student_metrics():
+        if not student_integration_enabled:
+            return manual_metrics("Students")
+
+        enrollments = StudentEnrollment.objects.filter(
+            institution=profile,
+            status="RUNNING",
+        ).select_related("student")
+
+        metrics = {
+            "total": enrollments.count(),
+            "male": 0,
+            "female": 0,
+            "present": 0,
+            "leave": 0,
+            "absent": 0,
         }
+
+        for enrollment in enrollments:
+            gender = (enrollment.student.gender or "").strip().lower()
+            if gender == "male":
+                metrics["male"] += 1
+            elif gender == "female":
+                metrics["female"] += 1
+
+        records = list(
+            StudentAttendance.objects.filter(
+                enrollment__in=enrollments,
+                date=today,
+                status__in=["P", "A", "L"],
+            )
+        )
+
+        for record in records:
+            if record.status == "P":
+                metrics["present"] += 1
+            elif record.status == "L":
+                metrics["leave"] += 1
+            elif record.status == "A":
+                metrics["absent"] += 1
+
+        if not records:
+            metrics["absent"] = metrics["total"]
+
+        return finalize_metrics(metrics)
+
+    def staff_metrics(category):
+        if not staff_integration_enabled:
+            return manual_metrics(category)
+
+        person_type = "TEACHER" if category == "Teachers" else "STAFF"
+
+        services = InstitutionStaffService.objects.filter(
+            institution=profile,
+            person_type=person_type,
+            status="RUNNING",
+            is_active=True,
+        )
+
+        people = UnclaimedPerson.objects.filter(
+            institution=profile,
+            person_type=person_type,
+            status="RUNNING",
+            is_active=True,
+        )
+
+        total = services.count() + people.count()
+
+        attendance = InstitutionStaffAttendance.objects.filter(
+            date=today,
+        ).filter(
+            Q(staff_service__in=services)
+            | Q(unclaimed_person__in=people)
+        )
+
+        present = attendance.filter(status="P").count()
+        leave = attendance.filter(status="L").count()
+
+        return finalize_metrics({
+            "total": total,
+            "male": 0,
+            "female": 0,
+            "present": present,
+            "leave": leave,
+            "absent": max(total - present - leave, 0),
+        })
 
     return Response(
         {
-            "students": latest_records["Students"],
-            "teachers": latest_records["Teachers"],
-            "staff": latest_records["Staff"],
+            "students": student_metrics(),
+            "teachers": staff_metrics("Teachers"),
+            "staff": staff_metrics("Staff"),
         },
         status=status.HTTP_200_OK,
     )
@@ -4744,10 +4896,24 @@ def institution_academic_data(request):
     """
     GET:
         Return academic data for the authenticated institution.
+        When student attendance integration is enabled, attendance
+        metrics are calculated from StudentAttendance.
 
-    POST/PUT:
-        Create or update academic data for a date + category.
+    POST:
+        When integration is enabled, save only total/male/female.
+        When disabled, preserve the existing manual attendance workflow.
     """
+    from django.db.models import Q
+    from .models import (
+        InstitutionAttendanceSettings,
+        InstitutionAcademicSession,
+        InstitutionStaffAttendance,
+        InstitutionStaffService,
+        UnclaimedPerson,
+        StudentAttendance,
+        StudentEnrollment,
+        StudentEnrollmentAcademicValue,
+    )
 
     try:
         profile = InstitutionProfile.objects.get(
@@ -4760,79 +4926,382 @@ def institution_academic_data(request):
             status=404,
         )
 
+    settings_obj, _ = InstitutionAttendanceSettings.objects.get_or_create(
+        institution=profile,
+    )
+    integration_enabled = settings_obj.student_attendance_enabled
+    staff_integration_enabled = settings_obj.staff_attendance_enabled
+
+    def attendance_metrics(category, selected_date):
+        empty = {
+            "male_present": 0,
+            "male_leave": 0,
+            "female_present": 0,
+            "female_leave": 0,
+            "present": 0,
+            "leave": 0,
+            "absent": 0,
+            "total": 0,
+            "male": 0,
+            "female": 0,
+        }
+
+        if not integration_enabled:
+            return empty
+
+        if category.strip().lower() in {"teachers", "staff"}:
+            return None
+
+        # Integration uses every RUNNING enrollment across all sessions.
+        enrollments = StudentEnrollment.objects.filter(
+            institution=profile,
+            status="RUNNING",
+        ).select_related("student")
+
+        if category.strip().lower() != "students":
+            level_enrollment_ids = StudentEnrollmentAcademicValue.objects.filter(
+                academic_level__institution=profile,
+                academic_level__name__iexact=category,
+            ).values_list("enrollment_id", flat=True)
+
+            enrollments = enrollments.filter(
+                Q(class_name__iexact=category)
+                | Q(pk__in=level_enrollment_ids)
+            )
+
+        records = StudentAttendance.objects.filter(
+            enrollment__in=enrollments,
+            date=selected_date,
+            status__in=["P", "A", "L"],
+        ).select_related("enrollment__student")
+
+        metrics = empty.copy()
+        metrics["total"] = enrollments.count()
+        metrics["male"] = 0
+        metrics["female"] = 0
+
+        for enrollment in enrollments:
+            gender = (enrollment.student.gender or "").strip().lower()
+            if gender == "male":
+                metrics["male"] += 1
+            elif gender == "female":
+                metrics["female"] += 1
+
+        for record in records:
+            status_value = record.status
+            gender = (record.enrollment.student.gender or "").strip().lower()
+
+            if status_value == "P":
+                metrics["present"] += 1
+                if gender == "male":
+                    metrics["male_present"] += 1
+                elif gender == "female":
+                    metrics["female_present"] += 1
+
+            elif status_value == "L":
+                metrics["leave"] += 1
+                if gender == "male":
+                    metrics["male_leave"] += 1
+                elif gender == "female":
+                    metrics["female_leave"] += 1
+
+            elif status_value == "A":
+                metrics["absent"] += 1
+
+        return metrics
+
+    def staff_attendance_metrics(category, selected_date):
+        if not staff_integration_enabled:
+            return None
+
+        normalized_category = category.strip().lower()
+        person_type = {
+            "teachers": "TEACHER",
+            "staff": "STAFF",
+        }.get(normalized_category)
+
+        if not person_type:
+            return None
+
+        services = InstitutionStaffService.objects.filter(
+            institution=profile,
+            person_type=person_type,
+            status="RUNNING",
+            is_active=True,
+        )
+
+        people = UnclaimedPerson.objects.filter(
+            institution=profile,
+            person_type=person_type,
+            status="RUNNING",
+            is_active=True,
+        )
+
+        total = services.count() + people.count()
+
+        attendance = InstitutionStaffAttendance.objects.filter(
+            date=selected_date,
+        ).filter(
+            Q(staff_service__in=services)
+            | Q(unclaimed_person__in=people)
+        )
+
+        present = attendance.filter(status="P").count()
+        leave = attendance.filter(status="L").count()
+
+        return {
+            "total": total,
+            "male": 0,
+            "female": 0,
+            "male_present": 0,
+            "male_leave": 0,
+            "female_present": 0,
+            "female_leave": 0,
+            "present": present,
+            "leave": leave,
+            "absent": max(total - present - leave, 0),
+        }
+
+    def serialize(item, use_attendance=False):
+        result = {
+            "id": item.id,
+            "date": item.date.isoformat(),
+            "category": item.category,
+            "total": item.total,
+            "male": item.male,
+            "female": item.female,
+            "male_present": item.male_present,
+            "male_leave": item.male_leave,
+            "female_present": item.female_present,
+            "female_leave": item.female_leave,
+            "present": item.present,
+            "leave": item.leave,
+            "absent": item.absent,
+        }
+
+        if use_attendance:
+            metrics = attendance_metrics(item.category, item.date)
+            if metrics is not None:
+                result.update(metrics)
+
+        return result
+
     if request.method == "GET":
-        date = request.query_params.get("date")
+        selected_date = request.query_params.get("date")
         category = request.query_params.get("category")
 
         queryset = InstitutionAcademicData.objects.filter(
             institution=profile
         )
 
-        if date:
-            queryset = queryset.filter(date=date)
+        if selected_date:
+            queryset = queryset.filter(date=selected_date)
 
         if category:
             queryset = queryset.filter(category=category)
 
-        data = [
-            {
-                "id": item.id,
-                "date": item.date.isoformat(),
-                "category": item.category,
-                "total": item.total,
-                "male": item.male,
-                "female": item.female,
-                "male_present": item.male_present,
-                "male_leave": item.male_leave,
-                "female_present": item.female_present,
-                "female_leave": item.female_leave,
-                "present": item.present,
-                "leave": item.leave,
-                "absent": item.absent,
-            }
-            for item in queryset
-        ]
+        if integration_enabled and (
+            not category or category.strip().lower() == "students"
+        ):
+            from django.utils import timezone
 
-        return Response({"results": data})
+            # Remove stale manually entered Students rows.
+            queryset = queryset.exclude(category__iexact="Students")
+
+            # Include every date with saved attendance, plus today.
+            running_enrollments = StudentEnrollment.objects.filter(
+                institution=profile,
+                status="RUNNING",
+            )
+
+            if selected_date:
+                from datetime import date as date_type
+
+                try:
+                    dynamic_dates = [
+                        date_type.fromisoformat(str(selected_date))
+                    ]
+                except ValueError:
+                    return Response(
+                        {"detail": "Invalid date format. Use YYYY-MM-DD."},
+                        status=400,
+                    )
+            else:
+                attendance_dates = StudentAttendance.objects.filter(
+                    enrollment__in=running_enrollments,
+                    status__in=["P", "A", "L"],
+                ).values_list("date", flat=True).distinct()
+
+                dynamic_dates = sorted(
+                    set(attendance_dates) | {timezone.localdate()}
+                )
+
+            results = [
+                serialize(item, use_attendance=False)
+                for item in queryset
+            ]
+
+            for attendance_date in dynamic_dates:
+                metrics = attendance_metrics("Students", attendance_date)
+                results.append({
+                    "id": None,
+                    "date": attendance_date.isoformat(),
+                    "category": "Students",
+                    **metrics,
+                })
+
+            results.sort(key=lambda item: (item["date"], item["category"]))
+
+        else:
+            results = [
+                serialize(item, use_attendance=integration_enabled)
+                for item in queryset
+            ]
+
+        if staff_integration_enabled:
+            staff_categories = {
+                "teachers": "Teachers",
+                "staff": "Staff",
+            }
+
+            if category:
+                normalized = category.strip().lower()
+                dynamic_categories = (
+                    [staff_categories[normalized]]
+                    if normalized in staff_categories
+                    else []
+                )
+            else:
+                dynamic_categories = ["Teachers", "Staff"]
+
+            if dynamic_categories:
+                from datetime import date as date_type
+                from django.utils import timezone
+
+                if selected_date:
+                    try:
+                        dynamic_dates = [
+                            date_type.fromisoformat(str(selected_date))
+                        ]
+                    except ValueError:
+                        return Response(
+                            {"detail": "Invalid date format. Use YYYY-MM-DD."},
+                            status=400,
+                        )
+                else:
+                    dynamic_date_set = {timezone.localdate()}
+
+                    for dynamic_category in dynamic_categories:
+                        normalized = dynamic_category.lower()
+                        person_type = (
+                            "TEACHER" if normalized == "teachers" else "STAFF"
+                        )
+
+                        active_services = InstitutionStaffService.objects.filter(
+                            institution=profile,
+                            person_type=person_type,
+                            status="RUNNING",
+                            is_active=True,
+                        )
+                        active_people = UnclaimedPerson.objects.filter(
+                            institution=profile,
+                            person_type=person_type,
+                            status="RUNNING",
+                            is_active=True,
+                        )
+
+                        attendance_dates = InstitutionStaffAttendance.objects.filter(
+                            Q(staff_service__in=active_services)
+                            | Q(unclaimed_person__in=active_people)
+                        ).values_list("date", flat=True).distinct()
+
+                        dynamic_date_set.update(attendance_dates)
+
+                    dynamic_dates = sorted(dynamic_date_set)
+
+                # Keep stored manual Academic records in the database,
+                # but do not mix them into integrated Teacher/Staff results.
+                results = [
+                    item for item in results
+                    if item.get("category", "").strip().lower()
+                    not in {"teachers", "staff"}
+                ]
+
+                for dynamic_category in dynamic_categories:
+                    for attendance_date in dynamic_dates:
+                        metrics = staff_attendance_metrics(
+                            dynamic_category,
+                            attendance_date,
+                        )
+                        results.append({
+                            "id": None,
+                            "date": attendance_date.isoformat(),
+                            "category": dynamic_category,
+                            **metrics,
+                        })
+
+                results.sort(
+                    key=lambda item: (item["date"], item["category"])
+                )
+
+        return Response({
+            "results": results,
+            "student_attendance_enabled": integration_enabled,
+            "staff_attendance_enabled": staff_integration_enabled,
+        })
 
     data = request.data
-
-    date = data.get("date")
+    selected_date = data.get("date")
     category = data.get("category")
 
-    if date:
+    if selected_date:
         from datetime import date as date_type
 
-        if isinstance(date, str):
+        if isinstance(selected_date, str):
             try:
-                date = date_type.fromisoformat(date)
+                selected_date = date_type.fromisoformat(selected_date)
             except ValueError:
                 return Response(
                     {"detail": "Invalid date format. Use YYYY-MM-DD."},
                     status=400,
                 )
 
-    if not date:
-        return Response(
-            {"detail": "Date is required."},
-            status=400,
-        )
+    if not selected_date:
+        return Response({"detail": "Date is required."}, status=400)
 
     if not category:
+        return Response({"detail": "Category is required."}, status=400)
+
+    if (
+        staff_integration_enabled
+        and str(category).strip().lower() in {"teachers", "staff"}
+    ):
         return Response(
-            {"detail": "Category is required."},
+            {
+                "detail": (
+                    "Manual Academic attendance entry is disabled for "
+                    "Teachers and Staff while Staff Attendance Integration is enabled."
+                )
+            },
             status=400,
         )
 
-    numeric_fields = [
-        "total",
-        "male",
-        "female",
-        "male_present",
-        "male_leave",
-        "female_present",
-        "female_leave",
-    ]
+    is_staff_category = str(category).strip().lower() in {"teachers", "staff"}
+    use_student_integration = integration_enabled and not is_staff_category
+
+    numeric_fields = (
+        ["total", "male", "female"]
+        if use_student_integration
+        else [
+            "total",
+            "male",
+            "female",
+            "male_present",
+            "male_leave",
+            "female_present",
+            "female_leave",
+        ]
+    )
 
     values = {}
 
@@ -4867,81 +5336,58 @@ def institution_academic_data(request):
             status=400,
         )
 
-    if (
-        values["male_present"] + values["male_leave"]
-        > values["male"]
-    ):
-        return Response(
-            {
-                "detail":
-                    "Male Present + Male Leave cannot exceed Total Male."
-            },
-            status=400,
+    if use_student_integration:
+        defaults = {
+            "total": values["total"],
+            "male": values["male"],
+            "female": values["female"],
+        }
+    else:
+        if values["male_present"] + values["male_leave"] > values["male"]:
+            return Response(
+                {
+                    "detail":
+                        "Male Present + Male Leave cannot exceed Total Male."
+                },
+                status=400,
+            )
+
+        if values["female_present"] + values["female_leave"] > values["female"]:
+            return Response(
+                {
+                    "detail":
+                        "Female Present + Female Leave cannot exceed Total Female."
+                },
+                status=400,
+            )
+
+        male_absent = (
+            values["male"] - values["male_present"] - values["male_leave"]
+        )
+        female_absent = (
+            values["female"] - values["female_present"] - values["female_leave"]
         )
 
-    if (
-        values["female_present"] + values["female_leave"]
-        > values["female"]
-    ):
-        return Response(
-            {
-                "detail":
-                    "Female Present + Female Leave cannot exceed Total Female."
-            },
-            status=400,
-        )
-
-    male_absent = (
-        values["male"]
-        - values["male_present"]
-        - values["male_leave"]
-    )
-
-    female_absent = (
-        values["female"]
-        - values["female_present"]
-        - values["female_leave"]
-    )
-
-    values["present"] = (
-        values["male_present"]
-        + values["female_present"]
-    )
-
-    values["leave"] = (
-        values["male_leave"]
-        + values["female_leave"]
-    )
-
-    values["absent"] = (
-        male_absent
-        + female_absent
-    )
+        values["present"] = values["male_present"] + values["female_present"]
+        values["leave"] = values["male_leave"] + values["female_leave"]
+        values["absent"] = male_absent + female_absent
+        defaults = values
 
     academic_data, created = InstitutionAcademicData.objects.update_or_create(
         institution=profile,
-        date=date,
+        date=selected_date,
         category=category,
-        defaults=values,
+        defaults=defaults,
     )
 
+    result = serialize(
+        academic_data,
+        use_attendance=integration_enabled,
+    )
+    result["created"] = created
+
     return Response(
-        {
-            "id": academic_data.id,
-            "date": academic_data.date.isoformat(),
-            "category": academic_data.category,
-            "total": academic_data.total,
-            "male": academic_data.male,
-            "female": academic_data.female,
-            "male_present": academic_data.male_present,
-            "male_leave": academic_data.male_leave,
-            "female_present": academic_data.female_present,
-            "female_leave": academic_data.female_leave,
-            "present": academic_data.present,
-            "leave": academic_data.leave,
-            "absent": academic_data.absent,
-            "created": created,
-        },
+        result,
         status=201 if created else 200,
     )
 
@@ -4950,7 +5396,7 @@ def institution_academic_data(request):
 @permission_classes([IsAuthenticated])
 def institution_attendance_weekly_holidays(request):
     """
-    Get or update weekly holidays for the institution.
+    Get or update institution attendance settings.
     Weekday values follow Python convention:
     Monday=0 ... Sunday=6.
     """
@@ -4972,43 +5418,109 @@ def institution_attendance_weekly_holidays(request):
 
     if request.method == "GET":
         weekly_holidays = settings_obj.weekly_holidays
-
         if not isinstance(weekly_holidays, list):
             weekly_holidays = []
 
         return Response({
             "weekly_holidays": weekly_holidays,
+            "student_attendance_enabled": settings_obj.student_attendance_enabled,
+            "staff_attendance_enabled": settings_obj.staff_attendance_enabled,
+            "default_staff_in_time": (
+                settings_obj.default_staff_in_time.strftime("%H:%M")
+                if settings_obj.default_staff_in_time
+                else None
+            ),
         })
 
-    weekly_holidays = request.data.get("weekly_holidays")
+    update_fields = []
 
+    if "weekly_holidays" in request.data:
+        weekly_holidays = request.data.get("weekly_holidays")
+
+        if not isinstance(weekly_holidays, list):
+            return Response(
+                {"detail": "weekly_holidays must be a list."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            weekly_holidays = sorted(set(int(day) for day in weekly_holidays))
+        except (TypeError, ValueError):
+            return Response(
+                {"detail": "Weekly holiday values must be integers."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if any(day < 0 or day > 6 for day in weekly_holidays):
+            return Response(
+                {"detail": "Weekly holiday values must be between 0 and 6."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        settings_obj.weekly_holidays = weekly_holidays
+        update_fields.append("weekly_holidays")
+
+    if "student_attendance_enabled" in request.data:
+        enabled = request.data.get("student_attendance_enabled")
+
+        if not isinstance(enabled, bool):
+            return Response(
+                {"detail": "student_attendance_enabled must be a boolean."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        settings_obj.student_attendance_enabled = enabled
+        update_fields.append("student_attendance_enabled")
+
+    if "staff_attendance_enabled" in request.data:
+        enabled = request.data.get("staff_attendance_enabled")
+
+        if not isinstance(enabled, bool):
+            return Response(
+                {"detail": "staff_attendance_enabled must be a boolean."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        settings_obj.staff_attendance_enabled = enabled
+        update_fields.append("staff_attendance_enabled")
+
+    if "default_staff_in_time" in request.data:
+        from datetime import datetime
+
+        raw_time = request.data.get("default_staff_in_time")
+
+        if raw_time in (None, ""):
+            settings_obj.default_staff_in_time = None
+        else:
+            try:
+                settings_obj.default_staff_in_time = datetime.strptime(
+                    raw_time,
+                    "%H:%M",
+                ).time()
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "default_staff_in_time must use HH:MM format."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        update_fields.append("default_staff_in_time")
+
+    if update_fields:
+        settings_obj.save(update_fields=[*update_fields, "updated_at"])
+
+    weekly_holidays = settings_obj.weekly_holidays
     if not isinstance(weekly_holidays, list):
-        return Response(
-            {"detail": "weekly_holidays must be a list."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        weekly_holidays = sorted(
-            set(int(day) for day in weekly_holidays)
-        )
-    except (TypeError, ValueError):
-        return Response(
-            {"detail": "Weekly holiday values must be integers."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if any(day < 0 or day > 6 for day in weekly_holidays):
-        return Response(
-            {"detail": "Weekly holiday values must be between 0 and 6."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    settings_obj.weekly_holidays = weekly_holidays
-    settings_obj.save(update_fields=["weekly_holidays", "updated_at"])
+        weekly_holidays = []
 
     return Response({
         "weekly_holidays": weekly_holidays,
+        "student_attendance_enabled": settings_obj.student_attendance_enabled,
+        "staff_attendance_enabled": settings_obj.staff_attendance_enabled,
+        "default_staff_in_time": (
+            settings_obj.default_staff_in_time.strftime("%H:%M")
+            if settings_obj.default_staff_in_time
+            else None
+        ),
     })
 
 
@@ -5464,6 +5976,13 @@ def institution_attendance_monthly(request):
             department=assigned_department,
         )
 
+    running_only = request.query_params.get("running_only") == "1"
+    today = date.today()
+    if running_only and year == today.year and month == today.month:
+        enrollments = enrollments.filter(
+            status=StudentEnrollment.STATUS_RUNNING,
+        )
+
     if session_id:
         try:
             enrollments = enrollments.filter(
@@ -5683,6 +6202,7 @@ def institution_attendance_monthly(request):
                     enrollment.student.global_student_id
                 ),
                 "student_name": enrollment.student.name,
+                "gender": enrollment.student.gender,
                 "photo": (
                     request.build_absolute_uri(current_photo.photo.url)
                     if (
@@ -5879,6 +6399,155 @@ def institution_student_attendance_save(request):
 @api_view(["POST"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
+def institution_student_attendance_bulk_save(request):
+    """Atomically save today's attendance for running students."""
+    from datetime import date
+
+    institution, assigned_department, is_owner = (
+        get_institution_department_access(request)
+    )
+    if institution is None:
+        return Response(
+            {"detail": "Institution profile not found or access denied."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    if not is_owner:
+        settings_obj = InstitutionDepartmentSettings.objects.filter(
+            institution=institution,
+            department=assigned_department,
+        ).first()
+        if not settings_obj or not settings_obj.can_manage_attendance:
+            return Response(
+                {"detail": "You do not have permission to manage attendance."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    try:
+        attendance_date = date.fromisoformat(
+            str(request.data.get("date") or "")
+        )
+    except (TypeError, ValueError):
+        return Response(
+            {"detail": "Invalid attendance date."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if attendance_date != date.today():
+        return Response(
+            {"detail": "Only today's attendance can be saved."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    records = request.data.get("records")
+    if not isinstance(records, list) or not records:
+        return Response(
+            {"detail": "Attendance records are required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    allowed_statuses = {
+        StudentAttendance.STATUS_PRESENT,
+        StudentAttendance.STATUS_ABSENT,
+        StudentAttendance.STATUS_LEAVE,
+    }
+    validated = []
+    seen_ids = set()
+
+    for item in records:
+        if not isinstance(item, dict):
+            return Response(
+                {"detail": "Invalid attendance record."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            enrollment_id = int(item.get("enrollment_id"))
+        except (TypeError, ValueError):
+            return Response(
+                {"detail": "Invalid enrollment ID."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        attendance_status = str(item.get("status") or "").strip().upper()
+        if enrollment_id <= 0 or enrollment_id in seen_ids:
+            return Response(
+                {"detail": "Invalid or duplicate enrollment ID."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if attendance_status not in allowed_statuses:
+            return Response(
+                {"detail": "Attendance status must be P, A, or L."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        seen_ids.add(enrollment_id)
+        validated.append((enrollment_id, attendance_status))
+
+    settings_obj = InstitutionAttendanceSettings.objects.filter(
+        institution=institution,
+    ).first()
+    weekly_holidays = set(
+        settings_obj.weekly_holidays
+        if settings_obj
+        and isinstance(settings_obj.weekly_holidays, list)
+        else []
+    )
+
+    if attendance_date.weekday() in weekly_holidays:
+        return Response(
+            {"detail": "Attendance cannot be recorded on a weekly holiday."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if InstitutionHoliday.objects.filter(
+        institution=institution,
+        from_date__lte=attendance_date,
+        to_date__gte=attendance_date,
+        is_active=True,
+    ).exists():
+        return Response(
+            {"detail": "Attendance cannot be recorded on an institution holiday."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    enrollment_query = StudentEnrollment.objects.filter(
+        id__in=seen_ids,
+        institution=institution,
+        status=StudentEnrollment.STATUS_RUNNING,
+    )
+    if not is_owner:
+        enrollment_query = enrollment_query.filter(
+            department=assigned_department,
+        )
+
+    enrollments = enrollment_query.in_bulk()
+    if set(enrollments.keys()) != seen_ids:
+        return Response(
+            {"detail": "One or more students are outside your permitted running-student scope."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    with transaction.atomic():
+        for enrollment_id, attendance_status in validated:
+            StudentAttendance.objects.update_or_create(
+                enrollment=enrollments[enrollment_id],
+                date=attendance_date,
+                defaults={"status": attendance_status},
+            )
+
+    return Response(
+        {
+            "date": attendance_date.isoformat(),
+            "saved_count": len(validated),
+            "detail": "Student attendance saved successfully.",
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
 def institution_staff_attendance_save(request):
     """
     Create or update one daily attendance record for an active running
@@ -6062,10 +6731,17 @@ def institution_staff_attendance_save(request):
         "date": attendance_date,
     }
 
+    check_in_time = (
+        timezone.now()
+        if attendance_status == InstitutionStaffAttendance.STATUS_PRESENT
+        else None
+    )
+
     attendance, created = InstitutionStaffAttendance.objects.update_or_create(
         **attendance_lookup,
         defaults={
             "status": attendance_status,
+            "check_in_time": check_in_time,
         },
     )
 
@@ -6076,6 +6752,11 @@ def institution_staff_attendance_save(request):
             "unclaimed_person_id": attendance.unclaimed_person_id,
             "date": attendance.date.isoformat(),
             "status": attendance.status,
+            "check_in_time": (
+                attendance.check_in_time.isoformat()
+                if attendance.check_in_time
+                else None
+            ),
             "created": created,
         },
         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
@@ -6216,6 +6897,25 @@ def institution_staff_attendance_monthly(request):
         and isinstance(settings_obj.weekly_holidays, list)
         else []
     )
+    global_staff_in_time = (
+        settings_obj.default_staff_in_time
+        if settings_obj
+        else None
+    )
+
+    department_staff_times = {
+        item.department.name: (item.staff_in_time or global_staff_in_time)
+        for item in InstitutionDepartmentSettings.objects.filter(
+            institution=institution,
+        ).select_related("department")
+    }
+
+    def get_effective_staff_in_time(department_name):
+        configured_time = (
+            department_staff_times.get(department_name)
+            or global_staff_in_time
+        )
+        return configured_time.strftime("%H:%M") if configured_time else None
 
     holiday_ranges = InstitutionHoliday.objects.filter(
         institution=institution,
@@ -6246,10 +6946,12 @@ def institution_staff_attendance_monthly(request):
             "unclaimed_person_id",
             "date",
             "status",
+            "check_in_time",
         )
     )
 
     attendance_map = {}
+    attendance_time_map = {}
 
     for record in attendance_records:
         if record["staff_service_id"] is not None:
@@ -6260,6 +6962,10 @@ def institution_staff_attendance_monthly(request):
                     record["date"],
                 )
             ] = record["status"]
+            if record["check_in_time"]:
+                attendance_time_map[
+                    ("deepafy", record["staff_service_id"], record["date"])
+                ] = timezone.localtime(record["check_in_time"]).strftime("%I:%M %p")
 
         if record["unclaimed_person_id"] is not None:
             attendance_map[
@@ -6269,8 +6975,12 @@ def institution_staff_attendance_monthly(request):
                     record["date"],
                 )
             ] = record["status"]
+            if record["check_in_time"]:
+                attendance_time_map[
+                    ("manual", record["unclaimed_person_id"], record["date"])
+                ] = timezone.localtime(record["check_in_time"]).strftime("%I:%M %p")
 
-    today = date.today()
+    today = timezone.localdate()
     dates = []
 
     for day in range(1, last_day_number + 1):
@@ -6296,11 +7006,7 @@ def institution_staff_attendance_monthly(request):
                 "is_future": current_date > today,
                 "is_holiday": status_code == "H",
                 "holiday_name": holiday_name,
-                "default_status": (
-                    status_code
-                    if status_code == "H"
-                    else "P"
-                ),
+                "default_status": status_code,
             }
         )
 
@@ -6308,6 +7014,7 @@ def institution_staff_attendance_monthly(request):
 
     for service in staff_services:
         daily = {}
+        daily_times = {}
 
         for date_info in dates:
             current_date = date.fromisoformat(
@@ -6322,10 +7029,9 @@ def institution_staff_attendance_monthly(request):
                 ("deepafy", service.id, current_date)
             )
 
-            daily[str(date_info["day"])] = (
-                saved_status
-                if saved_status
-                else "P"
+            daily[str(date_info["day"])] = saved_status
+            daily_times[str(date_info["day"])] = attendance_time_map.get(
+                ("deepafy", service.id, current_date)
             )
 
         teachers_staff.append(
@@ -6341,12 +7047,15 @@ def institution_staff_attendance_monthly(request):
                 "username": service.identity.username,
                 "designation": service.designation,
                 "department": service.department,
+                "effective_staff_in_time": get_effective_staff_in_time(service.department),
                 "attendance": daily,
+                "check_in_times": daily_times,
             }
         )
 
     for person in manual_staff:
         daily = {}
+        daily_times = {}
 
         for date_info in dates:
             current_date = date.fromisoformat(
@@ -6361,10 +7070,9 @@ def institution_staff_attendance_monthly(request):
                 ("manual", person.id, current_date)
             )
 
-            daily[str(date_info["day"])] = (
-                saved_status
-                if saved_status
-                else "P"
+            daily[str(date_info["day"])] = saved_status
+            daily_times[str(date_info["day"])] = attendance_time_map.get(
+                ("manual", person.id, current_date)
             )
 
         teachers_staff.append(
@@ -6377,7 +7085,9 @@ def institution_staff_attendance_monthly(request):
                 "username": None,
                 "designation": person.designation,
                 "department": person.department,
+                "effective_staff_in_time": get_effective_staff_in_time(person.department),
                 "attendance": daily,
+                "check_in_times": daily_times,
             }
         )
 
@@ -10712,10 +11422,12 @@ def institution_staff_attendance_monthly_public(request, username):
             "unclaimed_person_id",
             "date",
             "status",
+            "check_in_time",
         )
     )
 
     attendance_map = {}
+    attendance_time_map = {}
 
     for record in attendance_records:
         if record["staff_service_id"] is not None:
@@ -10726,6 +11438,12 @@ def institution_staff_attendance_monthly_public(request, username):
                     record["date"],
                 )
             ] = record["status"]
+            if record["check_in_time"]:
+                attendance_time_map[
+                    ("deepafy", record["staff_service_id"], record["date"])
+                ] = timezone.localtime(
+                    record["check_in_time"]
+                ).strftime("%I:%M %p")
 
         if record["unclaimed_person_id"] is not None:
             attendance_map[
@@ -10735,6 +11453,12 @@ def institution_staff_attendance_monthly_public(request, username):
                     record["date"],
                 )
             ] = record["status"]
+            if record["check_in_time"]:
+                attendance_time_map[
+                    ("manual", record["unclaimed_person_id"], record["date"])
+                ] = timezone.localtime(
+                    record["check_in_time"]
+                ).strftime("%I:%M %p")
 
     today = date.today()
     dates = []
@@ -10762,11 +11486,7 @@ def institution_staff_attendance_monthly_public(request, username):
                 "is_future": current_date > today,
                 "is_holiday": status_code == "H",
                 "holiday_name": holiday_name,
-                "default_status": (
-                    status_code
-                    if status_code == "H"
-                    else "P"
-                ),
+                "default_status": status_code,
             }
         )
 
@@ -10774,6 +11494,7 @@ def institution_staff_attendance_monthly_public(request, username):
 
     for service in staff_services:
         daily = {}
+        daily_times = {}
 
         for date_info in dates:
             current_date = date.fromisoformat(
@@ -10788,10 +11509,9 @@ def institution_staff_attendance_monthly_public(request, username):
                 ("deepafy", service.id, current_date)
             )
 
-            daily[str(date_info["day"])] = (
-                saved_status
-                if saved_status
-                else "P"
+            daily[str(date_info["day"])] = saved_status
+            daily_times[str(date_info["day"])] = attendance_time_map.get(
+                ("deepafy", service.id, current_date)
             )
 
         teachers_staff.append(
@@ -10808,11 +11528,13 @@ def institution_staff_attendance_monthly_public(request, username):
                 "designation": service.designation,
                 "department": service.department,
                 "attendance": daily,
+                "check_in_times": daily_times,
             }
         )
 
     for person in manual_staff:
         daily = {}
+        daily_times = {}
 
         for date_info in dates:
             current_date = date.fromisoformat(
@@ -10827,10 +11549,9 @@ def institution_staff_attendance_monthly_public(request, username):
                 ("manual", person.id, current_date)
             )
 
-            daily[str(date_info["day"])] = (
-                saved_status
-                if saved_status
-                else "P"
+            daily[str(date_info["day"])] = saved_status
+            daily_times[str(date_info["day"])] = attendance_time_map.get(
+                ("manual", person.id, current_date)
             )
 
         teachers_staff.append(
@@ -10844,6 +11565,7 @@ def institution_staff_attendance_monthly_public(request, username):
                 "designation": person.designation,
                 "department": person.department,
                 "attendance": daily,
+                "check_in_times": daily_times,
             }
         )
 
@@ -11365,10 +12087,20 @@ def institution_department_settings(request, department_id):
         )
 
     if request.method == "PUT" and not is_owner:
-        return Response(
-            {"detail": "Only the institution owner can update department settings."},
-            status=status.HTTP_403_FORBIDDEN,
-        )
+        department_settings = InstitutionDepartmentSettings.objects.filter(
+            institution=institution,
+            department=department,
+        ).first()
+
+        if not (
+            department_settings
+            and department_settings.can_manage_attendance
+            and "staff_in_time" in request.data
+        ):
+            return Response(
+                {"detail": "You can only manage attendance time for your assigned department."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
     permission_fields = (
         "can_manage_students",
@@ -11395,9 +12127,15 @@ def institution_department_settings(request, department_id):
             field for field in permission_fields if field in request.data
         ]
 
-        if not supplied_fields:
+        if not is_owner and supplied_fields:
             return Response(
-                {"detail": "At least one permission field is required."},
+                {"detail": "Department Admin cannot modify department permissions."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not supplied_fields and "staff_in_time" not in request.data:
+            return Response(
+                {"detail": "At least one department setting is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -11411,12 +12149,61 @@ def institution_department_settings(request, department_id):
         for field in supplied_fields:
             setattr(settings_obj, field, request.data[field])
 
-        settings_obj.save()
+        if "staff_in_time" in request.data:
+            from datetime import datetime
+
+            raw_time = request.data.get("staff_in_time")
+
+            if raw_time in (None, ""):
+                settings_obj.staff_in_time = None
+            else:
+                try:
+                    settings_obj.staff_in_time = datetime.strptime(
+                        raw_time,
+                        "%H:%M",
+                    ).time()
+                except (TypeError, ValueError):
+                    return Response(
+                        {"detail": "staff_in_time must use HH:MM format or be empty to inherit the global default."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        if supplied_fields or "staff_in_time" in request.data:
+            settings_obj.save()
+
+    attendance_settings = InstitutionAttendanceSettings.objects.filter(
+        institution=institution,
+    ).first()
+
+    global_staff_in_time = (
+        attendance_settings.default_staff_in_time
+        if attendance_settings
+        else None
+    )
+
+    effective_staff_in_time = (
+        settings_obj.staff_in_time or global_staff_in_time
+    )
 
     return Response({
         "department_id": department.id,
         "department_name": department.name,
         **{field: getattr(settings_obj, field) for field in permission_fields},
+        "staff_in_time": (
+            settings_obj.staff_in_time.strftime("%H:%M")
+            if settings_obj.staff_in_time
+            else None
+        ),
+        "global_default_staff_in_time": (
+            global_staff_in_time.strftime("%H:%M")
+            if global_staff_in_time
+            else None
+        ),
+        "effective_staff_in_time": (
+            effective_staff_in_time.strftime("%H:%M")
+            if effective_staff_in_time
+            else None
+        ),
         "updated_at": settings_obj.updated_at,
     })
 

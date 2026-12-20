@@ -1,3 +1,4 @@
+from corsheaders.defaults import default_headers
 """
 Django settings for config project.
 
@@ -176,6 +177,11 @@ DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
+]
+
+CORS_ALLOW_HEADERS = [
+    *default_headers,
+    "x-deepafy-workspace",
 ]
 
 CSRF_TRUSTED_ORIGINS = [

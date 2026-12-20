@@ -1,5 +1,7 @@
 from django.urls import path
 
+from .dashboard_views import institution_dashboard_summary
+
 from .views import (
     institution_type_list,
     institution_authority_list,
@@ -11,6 +13,7 @@ from .views import (
     institution_student_enrollment,
     institution_attendance_monthly,
     institution_student_attendance_save,
+    institution_student_attendance_bulk_save,
     institution_attendance_monthly_public,
     institution_academic_sessions_public,
     institution_selected_departments_public,
@@ -78,6 +81,7 @@ from .views import (
 
 
 urlpatterns = [
+    path("dashboard/summary/", institution_dashboard_summary, name="institution-dashboard-summary"),
     path(
         "profile/username/<str:username>/results/exams/",
         institution_public_exam_list,
@@ -152,6 +156,11 @@ urlpatterns = [
         "attendance/student/",
         institution_student_attendance_save,
         name="institution-student-attendance-save",
+    ),
+    path(
+        "attendance/student/bulk/",
+        institution_student_attendance_bulk_save,
+        name="institution-student-attendance-bulk-save",
     ),
     path(
         "attendance/staff-monthly/",

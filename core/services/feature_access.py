@@ -1,36 +1,35 @@
+import json
 from datetime import timedelta
 
 from django.utils import timezone
 
 from core.models import FeatureAccessControl, UserFeatureTrial, UserPremiumSubscription
-from identity.permissions import get_current_account_type, get_authenticated_identity
-from identity.models import AccountType
+
+from identity.workspace_context import resolve_active_workspace
 
 
-def get_current_feature(request, feature_key, account_type=None):
-    if account_type:
-        authenticated_identity = get_authenticated_identity(request)
-
-        if authenticated_identity is None:
-            return None, None, "Authentication credentials were not provided."
-
-        current_account_type = (
-            AccountType.objects
-            .filter(
-                identity=authenticated_identity,
-                account_type=account_type,
-                is_active=True,
-            )
-            .first()
-        )
-
-        if current_account_type is None:
-            return None, None, "Requested account type is not available for this user."
+def get_current_feature(request, feature_key, account_type=None, workspace=None):
+    if workspace is None:
+        current_account_type, workspace_error = resolve_active_workspace(request)
+        if workspace_error:
+            try:
+                detail = json.loads(workspace_error.content.decode()).get("detail")
+            except (ValueError, AttributeError):
+                detail = "Active workspace could not be resolved."
+            return None, None, detail, workspace_error.status_code
     else:
-        current_account_type = get_current_account_type(request)
+        current_account_type = workspace
+        workspace_error = None
 
-        if current_account_type is None:
-            return None, None, "No active primary account type found."
+    if account_type:
+        requested_type = str(account_type).strip().lower()
+        if requested_type != current_account_type.account_type:
+            return (
+                None,
+                current_account_type,
+                "Requested account type does not match the active workspace.",
+                403,
+            )
 
     try:
         feature = FeatureAccessControl.objects.get(
@@ -39,16 +38,17 @@ def get_current_feature(request, feature_key, account_type=None):
             is_enabled=True,
         )
     except FeatureAccessControl.DoesNotExist:
-        return None, current_account_type, "Feature not configured for the current account type."
+        return None, current_account_type, "Feature not configured for the current workspace.", 404
 
-    return feature, current_account_type, None
+    return feature, current_account_type, None, None
 
 
-def get_feature_access(request, feature_key, account_type=None):
-    feature, current_account_type, error = get_current_feature(
+def get_feature_access(request, feature_key, account_type=None, workspace=None):
+    feature, current_account_type, error, error_status = get_current_feature(
         request,
         feature_key,
         account_type=account_type,
+        workspace=workspace,
     )
 
     if error:
@@ -61,6 +61,7 @@ def get_feature_access(request, feature_key, account_type=None):
                 else None
             ),
             "detail": error,
+            "status_code": error_status,
         }
 
     if feature.access_level == "free":

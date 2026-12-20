@@ -3,6 +3,7 @@ from security.token_refresh import VersionedTokenRefreshView
 
 from . import views
 from . import password_reset
+from . import workspace_views
 
 
 urlpatterns = [
@@ -96,6 +97,16 @@ urlpatterns = [
         "account-types/switch/",
         views.account_type_switch,
         name="account-type-switch",
+    ),
+    path(
+        "workspace/",
+        workspace_views.workspace_context,
+        name="workspace-context",
+    ),
+    path(
+        "workspace/switch/",
+        workspace_views.workspace_switch,
+        name="workspace-switch",
     ),
     path(
         "personal-accounts/username/<str:username>/job-experiences/",

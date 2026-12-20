@@ -2,7 +2,7 @@ from django.db import models
 from django.db.models import Q
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
-from identity.models import PersonalAccount, UserIdentity
+from identity.models import AccountType, PersonalAccount, UserIdentity
 
 
 class Activity(models.Model):
@@ -213,10 +213,18 @@ class ActivityComment(models.Model):
         return f"{self.personal_account} commented on Activity #{self.activity_id}"
 
 class ActivityAppearance(models.Model):
+    account_type = models.OneToOneField(
+        AccountType,
+        on_delete=models.CASCADE,
+        related_name="activity_appearance",
+    )
+
     personal_account = models.OneToOneField(
         PersonalAccount,
         on_delete=models.CASCADE,
-        related_name="activity_appearance",
+        related_name="legacy_activity_appearance",
+        null=True,
+        blank=True,
     )
 
     background_color = models.CharField(
@@ -241,7 +249,7 @@ class ActivityAppearance(models.Model):
     )
 
     def __str__(self):
-        return f"Activity Appearance - {self.personal_account}"
+        return f"Activity Appearance - {self.account_type or self.personal_account}"
 
 class ActivityDefaultAppearance(models.Model):
     singleton_key = models.PositiveSmallIntegerField(

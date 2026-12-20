@@ -1,4 +1,10 @@
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.core.files.base import ContentFile
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.conf import settings
+from PIL import Image
+from io import BytesIO
+import tempfile
 from django.urls import reverse
 from django.contrib.contenttypes.models import ContentType
 
@@ -16,7 +22,8 @@ from institution.models import (
     InstitutionType,
     InstitutionTypeGroup,
 )
-from .models import Activity, ActivityLike, ActivityComment
+from .models import Activity, ActivityLike, ActivityComment, ActivityAppearance
+from core.models import FeatureAccessControl
 
 
 class ActivityCentralEngineAPITests(TestCase):
@@ -508,3 +515,360 @@ class ActivityCentralEngineAPITests(TestCase):
         result_ids = {item["id"] for item in response.json()["results"]}
         self.assertIn(professional_post["id"], result_ids)
         self.assertNotIn(personal_post["id"], result_ids)
+
+
+class WorkspaceAppearanceIsolationTests(TestCase):
+    def setUp(self):
+        self.identity = UserIdentity.objects.create(
+            email="workspace-appearance@example.com",
+            username="workspace_appearance",
+            status=UserIdentity.Status.ACTIVE,
+        )
+
+        self.personal_workspace = AccountType.objects.create(
+            identity=self.identity,
+            account_type=AccountType.Type.PERSONAL,
+            is_primary=True,
+            is_active=True,
+        )
+        self.institution_workspace = AccountType.objects.create(
+            identity=self.identity,
+            account_type=AccountType.Type.INSTITUTION,
+            is_primary=False,
+            is_active=True,
+        )
+        self.professional_workspace = AccountType.objects.create(
+            identity=self.identity,
+            account_type=AccountType.Type.PROFESSIONAL,
+            is_primary=False,
+            is_active=True,
+        )
+
+        self.personal_account = PersonalAccount.objects.create(
+            identity=self.identity,
+            display_name="Workspace Appearance Personal",
+            username="workspace_appearance_personal",
+        )
+
+        ActivityAppearance.objects.create(
+            account_type=self.personal_workspace,
+            personal_account=self.personal_account,
+            background_color="#11AA11",
+        )
+        ActivityAppearance.objects.create(
+            account_type=self.institution_workspace,
+            background_color="#1122AA",
+        )
+        ActivityAppearance.objects.create(
+            account_type=self.professional_workspace,
+            background_color="#AA2211",
+        )
+
+        token = RefreshToken.for_user(self.identity).access_token
+        self.auth_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        self.url = reverse("activity-appearance")
+
+    def get_appearance(self, workspace=None):
+        headers = dict(self.auth_headers)
+        if workspace:
+            headers["HTTP_X_DEEPAFY_WORKSPACE"] = workspace
+        return self.client.get(self.url, **headers)
+
+    def test_primary_workspace_uses_personal_appearance_by_default(self):
+        response = self.get_appearance()
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        data = response.json()
+        self.assertEqual(data["account_type"], "personal")
+        self.assertEqual(data["background_color"], "#11AA11")
+        self.assertEqual(
+            data["account_type_id"],
+            self.personal_workspace.id,
+        )
+
+    def test_institution_workspace_has_separate_appearance(self):
+        response = self.get_appearance("institution")
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        data = response.json()
+        self.assertEqual(data["account_type"], "institution")
+        self.assertEqual(data["background_color"], "#1122AA")
+        self.assertEqual(
+            data["account_type_id"],
+            self.institution_workspace.id,
+        )
+
+    def test_professional_workspace_has_separate_appearance(self):
+        response = self.get_appearance("professional")
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        data = response.json()
+        self.assertEqual(data["account_type"], "professional")
+        self.assertEqual(data["background_color"], "#AA2211")
+        self.assertEqual(
+            data["account_type_id"],
+            self.professional_workspace.id,
+        )
+
+    def test_invalid_workspace_is_rejected_without_fallback(self):
+        response = self.get_appearance("company")
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.json()["detail"],
+            "Selected workspace is not available.",
+        )
+
+
+class WorkspaceAppearanceUpdateIsolationTests(TestCase):
+    def setUp(self):
+        self.identity = UserIdentity.objects.create(
+            email="appearance-update@example.com",
+            username="appearance_update",
+            status=UserIdentity.Status.ACTIVE,
+        )
+
+        self.workspaces = {}
+        for account_type in (
+            AccountType.Type.PERSONAL,
+            AccountType.Type.INSTITUTION,
+            AccountType.Type.PROFESSIONAL,
+        ):
+            self.workspaces[account_type] = AccountType.objects.create(
+                identity=self.identity,
+                account_type=account_type,
+                is_primary=(account_type == AccountType.Type.PERSONAL),
+                is_active=True,
+            )
+
+            FeatureAccessControl.objects.create(
+                feature_key="activity_background_color",
+                feature_name="Activity Background Color",
+                account_type=account_type,
+                is_enabled=True,
+                access_level="free",
+            )
+
+        self.personal_account = PersonalAccount.objects.create(
+            identity=self.identity,
+            display_name="Appearance Update Personal",
+            username="appearance_update_personal",
+        )
+
+        ActivityAppearance.objects.create(
+            account_type=self.workspaces[AccountType.Type.PERSONAL],
+            personal_account=self.personal_account,
+            background_color="#11AA11",
+        )
+        ActivityAppearance.objects.create(
+            account_type=self.workspaces[AccountType.Type.INSTITUTION],
+            background_color="#1122AA",
+        )
+        ActivityAppearance.objects.create(
+            account_type=self.workspaces[AccountType.Type.PROFESSIONAL],
+            background_color="#AA2211",
+        )
+
+        token = RefreshToken.for_user(self.identity).access_token
+        self.auth_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        self.url = reverse("activity-background-color-update")
+
+    def update_color(self, workspace, color):
+        headers = dict(self.auth_headers)
+        headers["HTTP_X_DEEPAFY_WORKSPACE"] = workspace
+        return self.client.put(
+            self.url,
+            data={"background_color": color},
+            content_type="application/json",
+            **headers,
+        )
+
+    def test_background_color_update_is_isolated_per_workspace(self):
+        response = self.update_color("institution", "#3344CC")
+        self.assertEqual(response.status_code, 200, response.content.decode())
+
+        personal = ActivityAppearance.objects.get(
+            account_type=self.workspaces[AccountType.Type.PERSONAL]
+        )
+        institution = ActivityAppearance.objects.get(
+            account_type=self.workspaces[AccountType.Type.INSTITUTION]
+        )
+        professional = ActivityAppearance.objects.get(
+            account_type=self.workspaces[AccountType.Type.PROFESSIONAL]
+        )
+
+        self.assertEqual(personal.background_color, "#11AA11")
+        self.assertEqual(institution.background_color, "#3344CC")
+        self.assertEqual(professional.background_color, "#AA2211")
+
+    def test_personal_background_color_update_preserves_other_workspaces(self):
+        response = self.update_color("personal", "#55CC55")
+        self.assertEqual(response.status_code, 200, response.content.decode())
+
+        self.assertEqual(
+            ActivityAppearance.objects.get(
+                account_type=self.workspaces[AccountType.Type.PERSONAL]
+            ).background_color,
+            "#55CC55",
+        )
+        self.assertEqual(
+            ActivityAppearance.objects.get(
+                account_type=self.workspaces[AccountType.Type.INSTITUTION]
+            ).background_color,
+            "#1122AA",
+        )
+        self.assertEqual(
+            ActivityAppearance.objects.get(
+                account_type=self.workspaces[AccountType.Type.PROFESSIONAL]
+            ).background_color,
+            "#AA2211",
+        )
+
+    def test_invalid_workspace_cannot_update_background_color(self):
+        headers = dict(self.auth_headers)
+        headers["HTTP_X_DEEPAFY_WORKSPACE"] = "company"
+
+        response = self.client.put(
+            self.url,
+            data={"background_color": "#FFFFFF"},
+            content_type="application/json",
+            **headers,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+
+class WorkspaceWallpaperUpdateIsolationTests(TestCase):
+    def setUp(self):
+        self.media_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.media_dir.cleanup)
+
+        media_override = override_settings(MEDIA_ROOT=self.media_dir.name)
+        media_override.enable()
+        self.addCleanup(media_override.disable)
+
+        self.identity = UserIdentity.objects.create(
+            email="wallpaper-update@example.com",
+            username="wallpaper_update",
+            status=UserIdentity.Status.ACTIVE,
+        )
+
+        self.workspaces = {}
+        for account_type in (
+            AccountType.Type.PERSONAL,
+            AccountType.Type.INSTITUTION,
+            AccountType.Type.PROFESSIONAL,
+        ):
+            workspace = AccountType.objects.create(
+                identity=self.identity,
+                account_type=account_type,
+                is_primary=(account_type == AccountType.Type.PERSONAL),
+                is_active=True,
+            )
+            self.workspaces[account_type] = workspace
+
+            FeatureAccessControl.objects.create(
+                feature_key="activity_wallpaper",
+                feature_name="Activity Wallpaper",
+                account_type=account_type,
+                is_enabled=True,
+                access_level="free",
+            )
+
+        self.appearances = {}
+        for account_type, filename in (
+            (AccountType.Type.PERSONAL, "personal-old.png"),
+            (AccountType.Type.INSTITUTION, "institution-old.png"),
+            (AccountType.Type.PROFESSIONAL, "professional-old.png"),
+        ):
+            appearance = ActivityAppearance.objects.create(
+                account_type=self.workspaces[account_type],
+            )
+            appearance.wallpaper.save(
+                filename,
+                ContentFile(b"old-wallpaper-" + account_type.encode()),
+                save=True,
+            )
+            self.appearances[account_type] = appearance
+
+        token = RefreshToken.for_user(self.identity).access_token
+        self.auth_headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        self.url = reverse("activity-wallpaper-update")
+
+    def make_upload(self):
+        image_buffer = BytesIO()
+        Image.new("RGB", (160, 120), (30, 100, 180)).save(
+            image_buffer,
+            format="PNG",
+        )
+        return SimpleUploadedFile(
+            "new-wallpaper.png",
+            image_buffer.getvalue(),
+            content_type="image/png",
+        )
+
+    def upload_wallpaper(self, workspace):
+        headers = dict(self.auth_headers)
+        headers["HTTP_X_DEEPAFY_WORKSPACE"] = workspace
+        return self.client.post(
+            self.url,
+            data={"wallpaper": self.make_upload()},
+            **headers,
+        )
+
+    def test_wallpaper_update_is_isolated_per_workspace(self):
+        old_names = {
+            key: appearance.wallpaper.name
+            for key, appearance in self.appearances.items()
+        }
+        storage = self.appearances[
+            AccountType.Type.PERSONAL
+        ].wallpaper.storage
+
+        response = self.upload_wallpaper("institution")
+        self.assertEqual(response.status_code, 200, response.content.decode())
+
+        for account_type in (
+            AccountType.Type.PERSONAL,
+            AccountType.Type.PROFESSIONAL,
+        ):
+            appearance = ActivityAppearance.objects.get(
+                account_type=self.workspaces[account_type]
+            )
+            self.assertEqual(appearance.wallpaper.name, old_names[account_type])
+            self.assertTrue(storage.exists(old_names[account_type]))
+
+        institution = ActivityAppearance.objects.get(
+            account_type=self.workspaces[AccountType.Type.INSTITUTION]
+        )
+        self.assertNotEqual(
+            institution.wallpaper.name,
+            old_names[AccountType.Type.INSTITUTION],
+        )
+        self.assertFalse(
+            storage.exists(old_names[AccountType.Type.INSTITUTION])
+        )
+        self.assertTrue(storage.exists(institution.wallpaper.name))
+        self.assertEqual(response.json()["account_type"], "institution")
+
+    def test_invalid_workspace_cannot_update_wallpaper(self):
+        old_names = {
+            key: appearance.wallpaper.name
+            for key, appearance in self.appearances.items()
+        }
+
+        response = self.upload_wallpaper("company")
+        self.assertEqual(response.status_code, 403)
+
+        for account_type, old_name in old_names.items():
+            appearance = ActivityAppearance.objects.get(
+                account_type=self.workspaces[account_type]
+            )
+            self.assertEqual(appearance.wallpaper.name, old_name)
+            self.assertTrue(appearance.wallpaper.storage.exists(old_name))

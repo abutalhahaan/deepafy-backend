@@ -368,6 +368,173 @@ class InstitutionStaffAttendanceAPITests(APITestCase):
         self.assertEqual(manual_row["attendance"]["5"], "A")
 
 
+    def test_monthly_api_retires_due_staff_from_both_sources_and_preserves_attendance(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        today = timezone.localdate()
+        self.staff.retirement_date = today - timedelta(days=1)
+        self.staff.save(update_fields=['retirement_date'])
+
+        person = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name='Retirement Test Manual Staff',
+            designation='Assistant',
+            joining_date=date(2020, 1, 1),
+            retirement_date=today,
+        )
+
+        existing_attendance = InstitutionStaffAttendance.objects.create(
+            staff_service=self.staff,
+            date=today,
+            status=InstitutionStaffAttendance.STATUS_PRESENT,
+        )
+
+        response = self.client.get(
+            reverse('institution-staff-attendance-monthly'),
+            {'year': today.year, 'month': today.month},
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.staff.refresh_from_db()
+        person.refresh_from_db()
+
+        self.assertEqual(self.staff.status, InstitutionStaffService.STATUS_RETIRED)
+        self.assertEqual(person.status, UnclaimedPerson.STATUS_RETIRED)
+        self.assertTrue(
+            InstitutionStaffAttendance.objects.filter(
+                id=existing_attendance.id,
+                staff_service=self.staff,
+                date=today,
+                status=InstitutionStaffAttendance.STATUS_PRESENT,
+            ).exists()
+        )
+
+    def test_monthly_api_does_not_retire_future_or_inactive_staff(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        today = timezone.localdate()
+
+        self.staff.retirement_date = today
+        self.staff.is_active = False
+        self.staff.save(update_fields=['retirement_date', 'is_active'])
+
+        future_person = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name='Future Retirement Staff',
+            designation='Assistant',
+            joining_date=date(2020, 1, 1),
+            retirement_date=today + timedelta(days=1),
+        )
+
+        response = self.client.get(
+            reverse('institution-staff-attendance-monthly'),
+            {'year': today.year, 'month': today.month},
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.staff.refresh_from_db()
+        future_person.refresh_from_db()
+
+        self.assertEqual(self.staff.status, InstitutionStaffService.STATUS_RUNNING)
+        self.assertEqual(future_person.status, UnclaimedPerson.STATUS_RUNNING)
+
+
+    def test_public_monthly_api_exposes_both_staff_sources_and_attendance(self):
+        from django.utils import timezone
+
+        attendance_day = date.fromisoformat(self.attendance_date)
+        check_in = timezone.now()
+
+        person = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name="Public Manual Staff",
+            designation="Assistant Teacher",
+            joining_date=date(2020, 1, 1),
+        )
+
+        InstitutionStaffAttendance.objects.create(
+            staff_service=self.staff,
+            date=attendance_day,
+            status=InstitutionStaffAttendance.STATUS_PRESENT,
+            check_in_time=check_in,
+        )
+        InstitutionStaffAttendance.objects.create(
+            unclaimed_person=person,
+            date=attendance_day,
+            status=InstitutionStaffAttendance.STATUS_PRESENT,
+            check_in_time=check_in,
+        )
+        InstitutionStaffAttendance.objects.create(
+            staff_service=self.other_staff,
+            date=attendance_day,
+            status=InstitutionStaffAttendance.STATUS_PRESENT,
+            check_in_time=check_in,
+        )
+
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(
+            reverse(
+                "institution-staff-attendance-monthly-public",
+                kwargs={"username": self.owner.username},
+            ),
+            {"year": 2026, "month": 10},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 2)
+
+        rows = response.data["teachers_staff"]
+        deepafy_row = next(
+            row for row in rows if row["staff_source"] == "deepafy"
+        )
+        manual_row = next(
+            row for row in rows if row["staff_source"] == "manual"
+        )
+
+        self.assertEqual(deepafy_row["attendance"]["5"], "P")
+        self.assertEqual(manual_row["attendance"]["5"], "P")
+        self.assertEqual(
+            deepafy_row["check_in_times"]["5"],
+            timezone.localtime(check_in).strftime("%I:%M %p"),
+        )
+        self.assertEqual(
+            manual_row["check_in_times"]["5"],
+            timezone.localtime(check_in).strftime("%I:%M %p"),
+        )
+        self.assertEqual(deepafy_row["name"], "attendance_staff")
+        self.assertEqual(manual_row["name"], "Public Manual Staff")
+
+
+    def test_public_monthly_api_excludes_retired_and_inactive_staff(self):
+        self.staff.status = InstitutionStaffService.STATUS_RETIRED
+        self.staff.save(update_fields=["status"])
+
+        person = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name="Inactive Public Staff",
+            designation="Assistant",
+            joining_date=date(2020, 1, 1),
+            is_active=False,
+        )
+
+        response = self.client.get(
+            reverse(
+                "institution-staff-attendance-monthly-public",
+                kwargs={"username": self.owner.username},
+            ),
+            {"year": 2026, "month": 10},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["teachers_staff"], [])
+
+
 class InstitutionResultsAPITests(APITestCase):
     """API tests for institution class subjects, exams and marks."""
 
@@ -3123,6 +3290,102 @@ class InstitutionResultsAPITests(APITestCase):
 
         self.assertEqual(response.status_code, 403, response.data)
 
+    def test_monthly_attendance_running_only_preserves_historical_enrollments(self):
+        from datetime import date, timedelta
+        from institution.models import (
+            Student,
+            StudentEnrollment,
+        )
+
+        _exam_subject, running_enrollment = (
+            self._create_exam_subject_and_enrollment()
+        )
+
+        expected_ids = {
+            running_enrollment.student.global_student_id:
+                StudentEnrollment.STATUS_RUNNING,
+        }
+
+        for index, enrollment_status in enumerate([
+            StudentEnrollment.STATUS_GRADUATED,
+            StudentEnrollment.STATUS_TRANSFERRED,
+            StudentEnrollment.STATUS_DROPPED,
+        ], start=2):
+            student = Student.objects.create(
+                global_student_id=f"RST-00000{index}",
+                name=f"Historical Test Student {index}",
+            )
+            enrollment = StudentEnrollment.objects.create(
+                student=student,
+                institution=self.institution,
+                academic_session=self.session,
+                class_name=self.level.name,
+                roll=str(index),
+                status=enrollment_status,
+            )
+            expected_ids[student.global_student_id] = enrollment_status
+
+        today = date.today()
+        self.client.force_authenticate(user=self.owner)
+
+        current_response = self.client.get(
+            reverse("institution-attendance-monthly"),
+            {
+                "year": today.year,
+                "month": today.month,
+                "running_only": "1",
+            },
+        )
+        self.assertEqual(
+            current_response.status_code, 200, current_response.data
+        )
+        current_ids = {
+            student["global_student_id"]
+            for student in current_response.data["students"]
+        }
+        self.assertEqual(
+            current_ids,
+            {
+                student_id
+                for student_id, enrollment_status in expected_ids.items()
+                if enrollment_status == StudentEnrollment.STATUS_RUNNING
+            },
+        )
+
+        previous_month = today.replace(day=1) - timedelta(days=1)
+        historical_response = self.client.get(
+            reverse("institution-attendance-monthly"),
+            {
+                "year": previous_month.year,
+                "month": previous_month.month,
+                "running_only": "1",
+            },
+        )
+        self.assertEqual(
+            historical_response.status_code, 200, historical_response.data
+        )
+        historical_ids = {
+            student["global_student_id"]
+            for student in historical_response.data["students"]
+        }
+        self.assertEqual(historical_ids, set(expected_ids))
+
+        default_response = self.client.get(
+            reverse("institution-attendance-monthly"),
+            {
+                "year": previous_month.year,
+                "month": previous_month.month,
+            },
+        )
+        self.assertEqual(
+            default_response.status_code, 200, default_response.data
+        )
+        default_ids = {
+            student["global_student_id"]
+            for student in default_response.data["students"]
+        }
+        self.assertEqual(default_ids, set(expected_ids))
+
     def test_department_admin_attendance_endpoints_require_permission(self):
         admin, _department = self._create_department_admin_for_access_test()
         self.client.force_authenticate(user=admin)
@@ -3199,6 +3462,161 @@ class InstitutionResultsAPITests(APITestCase):
                 enrollment=enrollment,
                 date=date.today(),
                 status="P",
+            ).exists()
+        )
+
+    def test_owner_can_bulk_save_student_attendance(self):
+        from datetime import date
+        from institution.models import (
+            Student,
+            StudentEnrollment,
+            StudentAttendance,
+        )
+
+        _exam_subject, first_enrollment = self._create_exam_subject_and_enrollment()
+
+        second_student = Student.objects.create(
+            global_student_id="RST-BULK-0002",
+            name="Bulk Attendance Student Two",
+        )
+        second_enrollment = StudentEnrollment.objects.create(
+            student=second_student,
+            institution=self.institution,
+            academic_session=self.session,
+            class_name=self.level.name,
+            roll="2",
+        )
+
+        StudentAttendance.objects.create(
+            enrollment=first_enrollment,
+            date=date.today(),
+            status="A",
+        )
+
+        self.client.force_authenticate(user=self.owner)
+        response = self.client.post(
+            reverse("institution-student-attendance-bulk-save"),
+            {
+                "date": date.today().isoformat(),
+                "records": [
+                    {"enrollment_id": first_enrollment.id, "status": "P"},
+                    {"enrollment_id": second_enrollment.id, "status": "L"},
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["saved_count"], 2)
+        self.assertEqual(
+            StudentAttendance.objects.get(
+                enrollment=first_enrollment,
+                date=date.today(),
+            ).status,
+            "P",
+        )
+        self.assertEqual(
+            StudentAttendance.objects.get(
+                enrollment=second_enrollment,
+                date=date.today(),
+            ).status,
+            "L",
+        )
+
+    def test_department_admin_bulk_attendance_requires_permission(self):
+        from datetime import date
+
+        admin, _department = self._create_department_admin_for_access_test()
+        self.client.force_authenticate(user=admin)
+
+        response = self.client.post(
+            reverse("institution-student-attendance-bulk-save"),
+            {
+                "date": date.today().isoformat(),
+                "records": [{"enrollment_id": 999999, "status": "P"}],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403, response.data)
+
+    def test_department_admin_can_bulk_save_attendance_in_assigned_department(self):
+        from datetime import date
+        from institution.models import StudentAttendance
+
+        admin, department = self._create_department_admin_for_access_test(
+            can_manage_attendance=True
+        )
+        _exam_subject, enrollment = self._create_exam_subject_and_enrollment()
+        enrollment.department = department
+        enrollment.save(update_fields=["department"])
+
+        self.client.force_authenticate(user=admin)
+        response = self.client.post(
+            reverse("institution-student-attendance-bulk-save"),
+            {
+                "date": date.today().isoformat(),
+                "records": [{"enrollment_id": enrollment.id, "status": "A"}],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(
+            StudentAttendance.objects.filter(
+                enrollment=enrollment,
+                date=date.today(),
+                status="A",
+            ).exists()
+        )
+
+    def test_department_admin_bulk_save_rejects_other_department_atomically(self):
+        from datetime import date
+        from institution.models import (
+            Student,
+            StudentEnrollment,
+            StudentAttendance,
+        )
+
+        admin, assigned_department = self._create_department_admin_for_access_test(
+            can_manage_attendance=True
+        )
+        _exam_subject, allowed_enrollment = self._create_exam_subject_and_enrollment()
+        allowed_enrollment.department = assigned_department
+        allowed_enrollment.save(update_fields=["department"])
+
+        other_department = self._create_extra_department_for_access_test()
+        other_student = Student.objects.create(
+            global_student_id="RST-BULK-OTHER",
+            name="Other Department Bulk Student",
+        )
+        restricted_enrollment = StudentEnrollment.objects.create(
+            student=other_student,
+            institution=self.institution,
+            academic_session=self.session,
+            class_name=self.level.name,
+            department=other_department,
+            roll="3",
+        )
+
+        self.client.force_authenticate(user=admin)
+        response = self.client.post(
+            reverse("institution-student-attendance-bulk-save"),
+            {
+                "date": date.today().isoformat(),
+                "records": [
+                    {"enrollment_id": allowed_enrollment.id, "status": "P"},
+                    {"enrollment_id": restricted_enrollment.id, "status": "A"},
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertFalse(
+            StudentAttendance.objects.filter(
+                enrollment__in=[allowed_enrollment, restricted_enrollment],
+                date=date.today(),
             ).exists()
         )
 
@@ -3767,6 +4185,541 @@ class InstitutionResultsAPITests(APITestCase):
 
         denied_create = self.client.post(url, {}, format="json")
         self.assertEqual(denied_create.status_code, 403, denied_create.data)
+
+
+    def test_academic_attendance_integration_on_uses_saved_records_only(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+            Student,
+            StudentEnrollment,
+            StudentAttendance,
+        )
+
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={"student_attendance_enabled": True},
+        )
+
+        session_fields = {
+            field.name for field in self.session._meta.fields
+        }
+        if "is_active" in session_fields:
+            StudentEnrollment.objects.none()  # Keep setup isolated.
+            type(self.session).objects.filter(pk=self.session.pk).update(
+                is_active=True
+            )
+
+        records = [
+            ("RST-INT-ON-001", "Male", "P"),
+            ("RST-INT-ON-002", "Male", "A"),
+            ("RST-INT-ON-003", "Female", "L"),
+            ("RST-INT-ON-004", "Female", None),
+        ]
+
+        for index, (student_id, gender, attendance_status) in enumerate(records, 1):
+            student = Student.objects.create(
+                global_student_id=student_id,
+                name=f"Integration Student {index}",
+                gender=gender,
+            )
+            enrollment = StudentEnrollment.objects.create(
+                student=student,
+                institution=self.institution,
+                academic_session=self.session,
+                class_name=self.level.name,
+                roll=str(index),
+            )
+
+            if attendance_status:
+                StudentAttendance.objects.create(
+                    enrollment=enrollment,
+                    date=date.today(),
+                    status=attendance_status,
+                )
+
+        response = self.client.post(
+            reverse("institution-academic-data"),
+            {
+                "date": date.today().isoformat(),
+                "category": "Students",
+                "total": 4,
+                "male": 2,
+                "female": 2,
+                "male_present": 99,
+                "male_leave": 99,
+                "female_present": 99,
+                "female_leave": 99,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["present"], 1)
+        self.assertEqual(response.data["leave"], 1)
+        self.assertEqual(response.data["absent"], 1)
+        self.assertEqual(response.data["male_present"], 1)
+        self.assertEqual(response.data["male_leave"], 0)
+        self.assertEqual(response.data["female_present"], 0)
+        self.assertEqual(response.data["female_leave"], 1)
+
+        saved = InstitutionAcademicData.objects.get(
+            institution=self.institution,
+            date=date.today(),
+            category="Students",
+        )
+        self.assertEqual(saved.total, 4)
+        self.assertEqual(saved.male, 2)
+        self.assertEqual(saved.female, 2)
+
+        # Attendance aggregates must not be duplicated in Academic storage.
+        self.assertEqual(saved.male_present, 0)
+        self.assertEqual(saved.male_leave, 0)
+        self.assertEqual(saved.female_present, 0)
+        self.assertEqual(saved.female_leave, 0)
+        self.assertEqual(saved.present, 0)
+        self.assertEqual(saved.leave, 0)
+        self.assertEqual(saved.absent, 0)
+
+        get_response = self.client.get(
+            reverse("institution-academic-data"),
+            {"date": date.today().isoformat(), "category": "Students"},
+        )
+        self.assertEqual(get_response.status_code, 200, get_response.data)
+        self.assertTrue(get_response.data["student_attendance_enabled"])
+        self.assertEqual(len(get_response.data["results"]), 1)
+        self.assertEqual(get_response.data["results"][0]["present"], 1)
+        self.assertEqual(get_response.data["results"][0]["leave"], 1)
+        self.assertEqual(get_response.data["results"][0]["absent"], 1)
+
+    def test_academic_attendance_integration_on_reads_live_attendance(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+            Student,
+            StudentEnrollment,
+            StudentAttendance,
+        )
+
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={"student_attendance_enabled": True},
+        )
+
+        student = Student.objects.create(
+            global_student_id="RST-INT-LIVE-001",
+            name="Live Attendance Student",
+            gender="Male",
+        )
+        enrollment = StudentEnrollment.objects.create(
+            student=student,
+            institution=self.institution,
+            academic_session=self.session,
+            class_name=self.level.name,
+            roll="LIVE-1",
+        )
+        attendance = StudentAttendance.objects.create(
+            enrollment=enrollment,
+            date=date.today(),
+            status="P",
+        )
+
+        academic = InstitutionAcademicData.objects.create(
+            institution=self.institution,
+            date=date.today(),
+            category="Students",
+            total=1,
+            male=1,
+            female=0,
+            male_present=7,
+            present=7,
+            absent=0,
+        )
+
+        url = reverse("institution-academic-data")
+        params = {"date": date.today().isoformat(), "category": "Students"}
+
+        first_response = self.client.get(url, params)
+        self.assertEqual(first_response.status_code, 200, first_response.data)
+        first_entry = first_response.data["results"][0]
+        self.assertEqual(first_entry["present"], 1)
+
+        attendance.status = "A"
+        attendance.save(update_fields=["status"])
+
+        second_response = self.client.get(url, params)
+        self.assertEqual(second_response.status_code, 200, second_response.data)
+        second_entry = second_response.data["results"][0]
+        self.assertEqual(second_entry["present"], 0)
+        self.assertEqual(second_entry["absent"], 1)
+
+        academic.refresh_from_db()
+        self.assertEqual(academic.male_present, 7)
+        self.assertEqual(academic.present, 7)
+
+    def test_academic_attendance_integration_off_preserves_manual_entry(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+        )
+
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={"student_attendance_enabled": False},
+        )
+
+        response = self.client.post(
+            reverse("institution-academic-data"),
+            {
+                "date": date.today().isoformat(),
+                "category": "Students",
+                "total": 3,
+                "male": 2,
+                "female": 1,
+                "male_present": 1,
+                "male_leave": 0,
+                "female_present": 1,
+                "female_leave": 0,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["present"], 2)
+        self.assertEqual(response.data["leave"], 0)
+        self.assertEqual(response.data["absent"], 1)
+
+        saved = InstitutionAcademicData.objects.get(
+            institution=self.institution,
+            date=date.today(),
+            category="Students",
+        )
+        self.assertEqual(saved.male_present, 1)
+        self.assertEqual(saved.female_present, 1)
+        self.assertEqual(saved.present, 2)
+        self.assertEqual(saved.absent, 1)
+
+        get_response = self.client.get(
+            reverse("institution-academic-data"),
+            {"date": date.today().isoformat(), "category": "Students"},
+        )
+        self.assertEqual(get_response.status_code, 200, get_response.data)
+        self.assertFalse(get_response.data["student_attendance_enabled"])
+        self.assertEqual(get_response.data["results"][0]["present"], 2)
+        self.assertEqual(get_response.data["results"][0]["absent"], 1)
+
+
+    def test_staff_academic_integration_uses_both_profile_sources(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+            InstitutionStaffAttendance,
+            InstitutionStaffService,
+            UnclaimedPerson,
+        )
+
+        today = date.today()
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={"staff_attendance_enabled": True},
+        )
+
+        def create_service(username, person_type):
+            identity = UserIdentity.objects.create(
+                email=f"{username}@example.com",
+                username=username,
+            )
+            return InstitutionStaffService.objects.create(
+                institution=self.institution,
+                identity=identity,
+                person_type=person_type,
+                designation="Test Designation",
+                joining_date=date(2020, 1, 1),
+            )
+
+        teacher_present = create_service("staff_teacher_present", "TEACHER")
+        teacher_absent = create_service("staff_teacher_absent", "TEACHER")
+        teacher_leave = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name="Teacher Leave",
+            person_type="TEACHER",
+            designation="Assistant Teacher",
+            joining_date=date(2020, 1, 1),
+        )
+
+        staff_present = create_service("staff_member_present", "STAFF")
+        staff_absent = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name="Staff Without Attendance",
+            person_type="STAFF",
+            designation="Office Assistant",
+            joining_date=date(2020, 1, 1),
+        )
+
+        InstitutionStaffAttendance.objects.create(
+            staff_service=teacher_present,
+            date=today,
+            status="P",
+        )
+        InstitutionStaffAttendance.objects.create(
+            unclaimed_person=teacher_leave,
+            date=today,
+            status="L",
+        )
+        InstitutionStaffAttendance.objects.create(
+            staff_service=staff_present,
+            date=today,
+            status="P",
+        )
+
+        manual_teacher = InstitutionAcademicData.objects.create(
+            institution=self.institution,
+            date=today,
+            category="Teachers",
+            total=99,
+            present=88,
+        )
+        manual_staff = InstitutionAcademicData.objects.create(
+            institution=self.institution,
+            date=today,
+            category="Staff",
+            total=77,
+            present=66,
+        )
+
+        response = self.client.get(
+            reverse("institution-academic-data"),
+            {"date": today.isoformat()},
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["staff_attendance_enabled"])
+
+        results = {
+            item["category"]: item
+            for item in response.data["results"]
+        }
+        teachers = results["Teachers"]
+        staff = results["Staff"]
+
+        self.assertEqual(
+            (teachers["total"], teachers["present"], teachers["leave"], teachers["absent"]),
+            (3, 1, 1, 1),
+        )
+        self.assertEqual(
+            (staff["total"], staff["present"], staff["leave"], staff["absent"]),
+            (2, 1, 0, 1),
+        )
+
+        for item in (teachers, staff):
+            self.assertEqual(item["male"], 0)
+            self.assertEqual(item["female"], 0)
+            self.assertEqual(item["male_present"], 0)
+            self.assertEqual(item["female_present"], 0)
+
+        manual_teacher.refresh_from_db()
+        manual_staff.refresh_from_db()
+        self.assertEqual(manual_teacher.total, 99)
+        self.assertEqual(manual_teacher.present, 88)
+        self.assertEqual(manual_staff.total, 77)
+        self.assertEqual(manual_staff.present, 66)
+
+    def test_staff_academic_integration_blocks_manual_teacher_and_staff_entries(self):
+        from datetime import date
+        from institution.models import InstitutionAttendanceSettings
+
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={"staff_attendance_enabled": True},
+        )
+
+        url = reverse("institution-academic-data")
+        for category in ("Teachers", "Staff"):
+            response = self.client.post(
+                url,
+                {
+                    "date": date.today().isoformat(),
+                    "category": category,
+                    "total": 1,
+                    "male": 0,
+                    "female": 0,
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertIn("Staff Attendance Integration", response.data["detail"])
+
+    def test_staff_academic_manual_data_remains_available_when_integration_is_off(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+        )
+
+        today = date.today()
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={"staff_attendance_enabled": False},
+        )
+
+        saved = InstitutionAcademicData.objects.create(
+            institution=self.institution,
+            date=today,
+            category="Teachers",
+            total=12,
+            present=8,
+            leave=1,
+            absent=3,
+        )
+
+        response = self.client.get(
+            reverse("institution-academic-data"),
+            {"date": today.isoformat(), "category": "Teachers"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(response.data["staff_attendance_enabled"])
+        self.assertEqual(len(response.data["results"]), 1)
+
+        result = response.data["results"][0]
+        self.assertEqual(result["total"], 12)
+        self.assertEqual(result["present"], 8)
+        self.assertEqual(result["leave"], 1)
+        self.assertEqual(result["absent"], 3)
+
+        saved.refresh_from_db()
+        self.assertEqual(saved.total, 12)
+        self.assertEqual(saved.present, 8)
+        self.assertEqual(saved.leave, 1)
+        self.assertEqual(saved.absent, 3)
+
+    def test_student_integration_on_keeps_manual_teacher_and_staff_attendance(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+        )
+
+        today = date.today()
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={
+                "student_attendance_enabled": True,
+                "staff_attendance_enabled": False,
+            },
+        )
+
+        for category in ("Teachers", "Staff"):
+            response = self.client.post(
+                reverse("institution-academic-data"),
+                {
+                    "date": today.isoformat(),
+                    "category": category,
+                    "total": 10,
+                    "male": 6,
+                    "female": 4,
+                    "male_present": 4,
+                    "male_leave": 1,
+                    "female_present": 2,
+                    "female_leave": 1,
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+
+            saved = InstitutionAcademicData.objects.get(
+                institution=self.institution,
+                date=today,
+                category=category,
+            )
+            self.assertEqual(saved.present, 6)
+            self.assertEqual(saved.leave, 2)
+            self.assertEqual(saved.absent, 2)
+
+            get_response = self.client.get(
+                reverse("institution-academic-data"),
+                {"date": today.isoformat(), "category": category},
+            )
+            self.assertEqual(get_response.status_code, 200, get_response.data)
+            result = get_response.data["results"][0]
+            self.assertEqual(result["present"], 6)
+            self.assertEqual(result["leave"], 2)
+            self.assertEqual(result["absent"], 2)
+
+    def test_staff_integration_on_keeps_manual_student_attendance(self):
+        from datetime import date
+        from institution.models import (
+            InstitutionAcademicData,
+            InstitutionAttendanceSettings,
+        )
+
+        today = date.today()
+        InstitutionAttendanceSettings.objects.update_or_create(
+            institution=self.institution,
+            defaults={
+                "student_attendance_enabled": False,
+                "staff_attendance_enabled": True,
+            },
+        )
+
+        student_response = self.client.post(
+            reverse("institution-academic-data"),
+            {
+                "date": today.isoformat(),
+                "category": "Students",
+                "total": 10,
+                "male": 6,
+                "female": 4,
+                "male_present": 4,
+                "male_leave": 1,
+                "female_present": 2,
+                "female_leave": 1,
+            },
+            format="json",
+        )
+        self.assertEqual(student_response.status_code, 201, student_response.data)
+        self.assertEqual(student_response.data["present"], 6)
+        self.assertEqual(student_response.data["leave"], 2)
+        self.assertEqual(student_response.data["absent"], 2)
+
+        saved = InstitutionAcademicData.objects.get(
+            institution=self.institution,
+            date=today,
+            category="Students",
+        )
+        self.assertEqual(saved.present, 6)
+        self.assertEqual(saved.leave, 2)
+        self.assertEqual(saved.absent, 2)
+
+        get_response = self.client.get(
+            reverse("institution-academic-data"),
+            {"date": today.isoformat(), "category": "Students"},
+        )
+        self.assertEqual(get_response.status_code, 200, get_response.data)
+        self.assertEqual(get_response.data["results"][0]["present"], 6)
+
+        for category in ("Teachers", "Staff"):
+            response = self.client.post(
+                reverse("institution-academic-data"),
+                {
+                    "date": today.isoformat(),
+                    "category": category,
+                    "total": 1,
+                    "male": 1,
+                    "female": 0,
+                    "male_present": 1,
+                    "male_leave": 0,
+                    "female_present": 0,
+                    "female_leave": 0,
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertIn("Staff Attendance Integration", response.data["detail"])
 
     def _create_extra_department_for_access_test(self):
         from institution.models import Department
@@ -4843,3 +5796,302 @@ class InstitutionTabBackgroundAPITests(APITestCase):
         settings = self.institution.tab_backgrounds["Overview"]
         self.assertTrue(settings.get("background_image"))
         self.assertNotIn("background_color", settings)
+
+
+class InstitutionAcademicOverviewAttendanceIntegrationTests(APITestCase):
+    """Tests for today's Overview statistics and attendance integration."""
+
+    def setUp(self):
+        from datetime import date
+        from django.apps import apps
+        from institution.models import InstitutionAcademicSession
+
+        country_model = apps.get_model("organization", "Country")
+        region_model = country_model._meta.get_field(
+            "region"
+        ).remote_field.model
+
+        region = region_model.objects.create(
+            name="Overview Integration Test Region"
+        )
+        country = country_model.objects.create(
+            region=region,
+            name="Overview Integration Test Country",
+            code="OIT",
+        )
+
+        group = InstitutionTypeGroup.objects.create(
+            name="Overview Integration Test Group"
+        )
+        institution_type = InstitutionType.objects.create(
+            group=group,
+            name="Overview Integration Test Type",
+        )
+
+        self.owner = UserIdentity.objects.create(
+            email="overview-integration-owner@example.com",
+            username="overview_integration_owner",
+        )
+        self.institution = InstitutionProfile.objects.create(
+            identity=self.owner,
+            institution_name="Overview Integration Test Institution",
+            institution_type=institution_type,
+            country=country,
+            global_identity_code="OIT",
+        )
+
+        self.session = InstitutionAcademicSession.objects.create(
+            institution=self.institution,
+            name="Overview Test Session",
+            start_date=date(2026, 1, 1),
+            end_date=date(2027, 12, 31),
+            status="ACTIVE",
+            is_current=True,
+        )
+
+        self.url = reverse(
+            "institution-academic-overview",
+            kwargs={"username": self.owner.username},
+        )
+
+    def get_overview(self):
+        return self.client.get(self.url)
+
+    def test_student_integration_uses_today_attendance_records(self):
+        from django.utils import timezone
+        from institution.models import (
+            InstitutionAttendanceSettings,
+            Student,
+            StudentEnrollment,
+            StudentAttendance,
+        )
+
+        today = timezone.localdate()
+
+        InstitutionAttendanceSettings.objects.create(
+            institution=self.institution,
+            student_attendance_enabled=True,
+        )
+
+        male_student = Student.objects.create(
+            global_student_id="OIT-ST-001",
+            name="Overview Male Student",
+            gender="Male",
+        )
+        female_student = Student.objects.create(
+            global_student_id="OIT-ST-002",
+            name="Overview Female Student",
+            gender="Female",
+        )
+
+        male_enrollment = StudentEnrollment.objects.create(
+            student=male_student,
+            institution=self.institution,
+            academic_session=self.session,
+            class_name="Class 6",
+        )
+        female_enrollment = StudentEnrollment.objects.create(
+            student=female_student,
+            institution=self.institution,
+            academic_session=self.session,
+            class_name="Class 6",
+        )
+
+        StudentAttendance.objects.create(
+            enrollment=male_enrollment,
+            date=today,
+            status=StudentAttendance.STATUS_PRESENT,
+        )
+        StudentAttendance.objects.create(
+            enrollment=female_enrollment,
+            date=today,
+            status=StudentAttendance.STATUS_LEAVE,
+        )
+
+        response = self.get_overview()
+
+        self.assertEqual(response.status_code, 200)
+        students = response.data["students"]
+        self.assertEqual(students["date"], today.isoformat())
+        self.assertEqual(students["total"], 2)
+        self.assertEqual(students["male"], 1)
+        self.assertEqual(students["female"], 1)
+        self.assertEqual(students["present"], 1)
+        self.assertEqual(students["leave"], 1)
+        self.assertEqual(students["absent"], 0)
+
+    def test_student_integration_without_today_records_counts_all_absent(self):
+        from django.utils import timezone
+        from institution.models import (
+            InstitutionAttendanceSettings,
+            Student,
+            StudentEnrollment,
+        )
+
+        today = timezone.localdate()
+
+        InstitutionAttendanceSettings.objects.create(
+            institution=self.institution,
+            student_attendance_enabled=True,
+        )
+
+        student = Student.objects.create(
+            global_student_id="OIT-ST-003",
+            name="No Attendance Student",
+            gender="Male",
+        )
+        StudentEnrollment.objects.create(
+            student=student,
+            institution=self.institution,
+            academic_session=self.session,
+            class_name="Class 6",
+        )
+
+        response = self.get_overview()
+
+        self.assertEqual(response.status_code, 200)
+        students = response.data["students"]
+        self.assertEqual(students["date"], today.isoformat())
+        self.assertEqual(students["total"], 1)
+        self.assertEqual(students["present"], 0)
+        self.assertEqual(students["leave"], 0)
+        self.assertEqual(students["absent"], 1)
+
+    def test_staff_integration_separates_teachers_and_staff(self):
+        from django.utils import timezone
+        from institution.models import (
+            InstitutionAttendanceSettings,
+            InstitutionStaffService,
+            InstitutionStaffAttendance,
+            UnclaimedPerson,
+        )
+
+        today = timezone.localdate()
+
+        InstitutionAttendanceSettings.objects.create(
+            institution=self.institution,
+            staff_attendance_enabled=True,
+        )
+
+        teacher_identity = UserIdentity.objects.create(
+            email="overview-teacher@example.com",
+            username="overview_teacher",
+        )
+        teacher_service = InstitutionStaffService.objects.create(
+            institution=self.institution,
+            identity=teacher_identity,
+            person_type="TEACHER",
+            designation="Teacher",
+            joining_date=today,
+        )
+
+        manual_teacher = UnclaimedPerson.objects.create(
+            institution=self.institution,
+            full_name="Manual Overview Teacher",
+            person_type="TEACHER",
+            designation="Teacher",
+            joining_date=today,
+        )
+
+        staff_identity = UserIdentity.objects.create(
+            email="overview-staff@example.com",
+            username="overview_staff",
+        )
+        InstitutionStaffService.objects.create(
+            institution=self.institution,
+            identity=staff_identity,
+            person_type="STAFF",
+            designation="Staff",
+            joining_date=today,
+        )
+
+        InstitutionStaffAttendance.objects.create(
+            staff_service=teacher_service,
+            date=today,
+            status=InstitutionStaffAttendance.STATUS_PRESENT,
+        )
+        InstitutionStaffAttendance.objects.create(
+            unclaimed_person=manual_teacher,
+            date=today,
+            status=InstitutionStaffAttendance.STATUS_LEAVE,
+        )
+
+        response = self.get_overview()
+
+        self.assertEqual(response.status_code, 200)
+
+        teachers = response.data["teachers"]
+        self.assertEqual(teachers["date"], today.isoformat())
+        self.assertEqual(teachers["total"], 2)
+        self.assertEqual(teachers["present"], 1)
+        self.assertEqual(teachers["leave"], 1)
+        self.assertEqual(teachers["absent"], 0)
+
+        staff = response.data["staff"]
+        self.assertEqual(staff["date"], today.isoformat())
+        self.assertEqual(staff["total"], 1)
+        self.assertEqual(staff["present"], 0)
+        self.assertEqual(staff["leave"], 0)
+        self.assertEqual(staff["absent"], 1)
+
+    def test_integration_off_uses_only_today_manual_academic_data(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from institution.models import InstitutionAcademicData
+
+        today = timezone.localdate()
+        yesterday = today - timedelta(days=1)
+
+        for category, total in (
+            ("Students", 25),
+            ("Teachers", 5),
+            ("Staff", 8),
+        ):
+            InstitutionAcademicData.objects.create(
+                institution=self.institution,
+                date=yesterday,
+                category=category,
+                total=total + 100,
+                present=total + 100,
+            )
+            InstitutionAcademicData.objects.create(
+                institution=self.institution,
+                date=today,
+                category=category,
+                total=total,
+                present=total - 1,
+                leave=1,
+            )
+
+        response = self.get_overview()
+
+        self.assertEqual(response.status_code, 200)
+
+        for key, total in (
+            ("students", 25),
+            ("teachers", 5),
+            ("staff", 8),
+        ):
+            metrics = response.data[key]
+            self.assertEqual(metrics["date"], today.isoformat())
+            self.assertEqual(metrics["total"], total)
+            self.assertEqual(metrics["present"], total - 1)
+            self.assertEqual(metrics["leave"], 1)
+
+    def test_missing_attendance_settings_does_not_create_settings(self):
+        from institution.models import InstitutionAttendanceSettings
+
+        self.assertFalse(
+            InstitutionAttendanceSettings.objects.filter(
+                institution=self.institution
+            ).exists()
+        )
+
+        response = self.get_overview()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(
+            InstitutionAttendanceSettings.objects.filter(
+                institution=self.institution
+            ).exists()
+        )

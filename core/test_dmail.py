@@ -724,3 +724,98 @@ class DmailReplyTests(DmailSendInboxTests):
             messages[0]["thread_id"],
             messages[1]["thread_id"],
         )
+
+
+from rest_framework_simplejwt.tokens import RefreshToken
+
+
+class DmailWorkspaceIsolationTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+        self.sender = UserIdentity.objects.create(
+            first_name="Workspace",
+            last_name="Sender",
+            username="workspace_sender",
+            email="workspace_sender@example.com",
+            is_active=True,
+        )
+        self.receiver = UserIdentity.objects.create(
+            first_name="Workspace",
+            last_name="Receiver",
+            username="workspace_receiver",
+            email="workspace_receiver@example.com",
+            is_active=True,
+        )
+
+        for identity in (self.sender, self.receiver):
+            AccountType.objects.create(
+                identity=identity,
+                account_type=AccountType.Type.PERSONAL,
+                is_primary=True,
+                is_active=True,
+            )
+            AccountType.objects.create(
+                identity=identity,
+                account_type=AccountType.Type.COMPANY,
+                is_primary=False,
+                is_active=True,
+            )
+
+    def authenticate(self, identity):
+        token = RefreshToken.for_user(identity).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_company_dmail_is_not_visible_in_personal_inbox(self):
+        self.authenticate(self.sender)
+
+        send_response = self.client.post(
+            "/api/core/messaging/send/",
+            {
+                "receiver": self.receiver.username,
+                "subject": "Company Workspace Message",
+                "body": "Company-only message",
+            },
+            format="json",
+            HTTP_X_DEEPAFY_WORKSPACE="company",
+        )
+
+        self.assertEqual(send_response.status_code, 201)
+
+        dmail = Dmail.objects.get(
+            sender=self.sender,
+            receiver=self.receiver,
+            subject="Company Workspace Message",
+        )
+        self.assertEqual(dmail.account_type, "company")
+
+        self.authenticate(self.receiver)
+
+        company_inbox = self.client.get(
+            "/api/core/messaging/inbox/",
+            HTTP_X_DEEPAFY_WORKSPACE="company",
+        )
+        self.assertEqual(company_inbox.status_code, 200)
+        self.assertEqual(company_inbox.data["account_type"], "company")
+        self.assertIn("Company Workspace Message", str(company_inbox.data))
+
+        personal_inbox = self.client.get(
+            "/api/core/messaging/inbox/",
+            HTTP_X_DEEPAFY_WORKSPACE="personal",
+        )
+        self.assertEqual(personal_inbox.status_code, 200)
+        self.assertEqual(personal_inbox.data["account_type"], "personal")
+        self.assertNotIn("Company Workspace Message", str(personal_inbox.data))
+
+        self.assertTrue(
+            AccountType.objects.get(
+                identity=self.sender,
+                account_type="personal",
+            ).is_primary
+        )
+        self.assertTrue(
+            AccountType.objects.get(
+                identity=self.receiver,
+                account_type="personal",
+            ).is_primary
+        )

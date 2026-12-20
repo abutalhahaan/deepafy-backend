@@ -338,3 +338,95 @@ class AnimationAPITests(TestCase):
         self.assertEqual(response.data["settings"]["preset"], "liquid")
         self.assertEqual(response.data["settings"]["duration"], 620)
         self.assertEqual(response.data["settings"]["easing"], "ease-in-out")
+
+
+class AnimationWorkspaceHeaderIsolationTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+        self.user = UserIdentity.objects.create(
+            first_name="Workspace",
+            last_name="Animation",
+            username="workspace_animation",
+            email="workspace_animation@example.com",
+            is_active=True,
+        )
+
+        self.personal = AccountType.objects.create(
+            identity=self.user,
+            account_type=AccountType.Type.PERSONAL,
+            is_primary=True,
+            is_active=True,
+        )
+        self.company = AccountType.objects.create(
+            identity=self.user,
+            account_type=AccountType.Type.COMPANY,
+            is_primary=False,
+            is_active=True,
+        )
+
+        AnimationGlobalSetting.objects.create(
+            pk=1,
+            user_customization_enabled=True,
+            global_default={
+                "enabled": True,
+                "preset": "fade",
+                "duration": 200,
+                "easing": "ease-out",
+                "intensity": 1,
+            },
+        )
+        AnimationAccountSetting.objects.create(
+            account_type="personal",
+            settings={"preset": "scale"},
+        )
+        AnimationAccountSetting.objects.create(
+            account_type="company",
+            settings={"preset": "zoom"},
+        )
+
+        token = RefreshToken.for_user(self.user).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_workspace_header_isolates_animation_preferences_without_primary_switch(self):
+        company_settings = self.client.get(
+            "/api/core/animation/settings/",
+            HTTP_X_DEEPAFY_WORKSPACE="company",
+        )
+        self.assertEqual(company_settings.status_code, 200)
+        self.assertEqual(company_settings.data["account_type"], "company")
+        self.assertEqual(company_settings.data["settings"]["preset"], "zoom")
+
+        update_response = self.client.patch(
+            "/api/core/animation/preferences/",
+            {"global_override": {"preset": "blur"}},
+            format="json",
+            HTTP_X_DEEPAFY_WORKSPACE="company",
+        )
+        self.assertEqual(update_response.status_code, 200)
+
+        personal_settings = self.client.get(
+            "/api/core/animation/settings/",
+            HTTP_X_DEEPAFY_WORKSPACE="personal",
+        )
+        self.assertEqual(personal_settings.status_code, 200)
+        self.assertEqual(personal_settings.data["account_type"], "personal")
+        self.assertEqual(personal_settings.data["settings"]["preset"], "scale")
+        self.assertEqual(
+            personal_settings.data["preferences"]["global_override"],
+            {},
+        )
+
+        company_settings = self.client.get(
+            "/api/core/animation/settings/",
+            HTTP_X_DEEPAFY_WORKSPACE="company",
+        )
+        self.assertEqual(
+            company_settings.data["preferences"]["global_override"]["preset"],
+            "blur",
+        )
+
+        self.personal.refresh_from_db()
+        self.company.refresh_from_db()
+        self.assertTrue(self.personal.is_primary)
+        self.assertFalse(self.company.is_primary)
