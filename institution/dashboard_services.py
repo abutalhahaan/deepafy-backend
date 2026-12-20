@@ -10,6 +10,7 @@ from .models import (
     InstitutionHoliday,
     StudentEnrollment,
     StudentAttendance,
+    StudentAttendanceSnapshot,
     InstitutionStaffService,
     InstitutionStaffAttendance,
     UnclaimedPerson,
@@ -105,9 +106,17 @@ def _scope_summary(institution, department, is_owner):
         **department_filter,
     )
 
+    student_snapshot = None
+    if not student_integration_enabled and department is None:
+        student_snapshot = StudentAttendanceSnapshot.objects.filter(
+            institution=institution, date=today
+        ).first()
+
     if permissions["can_manage_students"]:
         if student_integration_enabled:
             student_total = running_enrollments.count()
+        elif student_snapshot is not None:
+            student_total = student_snapshot.total
         elif session is not None:
             student_total = StudentEnrollment.objects.filter(
                 institution=institution,
@@ -141,6 +150,13 @@ def _scope_summary(institution, department, is_owner):
                 "holiday": is_student_holiday,
             }
 
+        elif student_snapshot is not None:
+            student_attendance = {
+                "present": student_snapshot.present,
+                "absent": student_snapshot.absent,
+                "leave": student_snapshot.leave,
+                "holiday": False,
+            }
         elif session is not None:
             attendance_enrollments = StudentEnrollment.objects.filter(
                 institution=institution,

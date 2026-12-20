@@ -1145,6 +1145,47 @@ class StudentInstitutionIdentity(models.Model):
         )
 
 
+class StudentAttendanceSnapshot(models.Model):
+    """Immutable-source snapshot used when live student integration is off."""
+
+    institution = models.ForeignKey(
+        "InstitutionProfile",
+        on_delete=models.CASCADE,
+        related_name="student_attendance_snapshots",
+    )
+    date = models.DateField()
+    total = models.PositiveIntegerField(default=0)
+    male = models.PositiveIntegerField(default=0)
+    female = models.PositiveIntegerField(default=0)
+    male_present = models.PositiveIntegerField(default=0)
+    male_leave = models.PositiveIntegerField(default=0)
+    female_present = models.PositiveIntegerField(default=0)
+    female_leave = models.PositiveIntegerField(default=0)
+    present = models.PositiveIntegerField(default=0)
+    leave = models.PositiveIntegerField(default=0)
+    absent = models.PositiveIntegerField(default=0)
+    manual_override = models.BooleanField(default=False)
+    captured_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-date"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["institution", "date"],
+                name="unique_student_attendance_snapshot_date",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["institution", "date"],
+                name="student_snapshot_inst_date_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.institution.institution_name} - Students - {self.date}"
+
+
 class InstitutionAttendanceSettings(models.Model):
     """
     Institution-level attendance configuration.

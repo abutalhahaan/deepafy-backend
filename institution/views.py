@@ -4725,6 +4725,7 @@ def institution_academic_overview(request, username):
         InstitutionStaffService,
         StudentAttendance,
         StudentEnrollment,
+        StudentAttendanceSnapshot,
         UnclaimedPerson,
     )
 
@@ -4780,16 +4781,31 @@ def institution_academic_overview(request, username):
             date=today,
         ).first()
 
+        snapshot = StudentAttendanceSnapshot.objects.filter(
+            institution=profile, date=today
+        ).first()
+
+        # A manual entry made while integration is OFF is authoritative.
+        if snapshot and not snapshot.manual_override:
+            return finalize_metrics({
+                "total": snapshot.total, "male": snapshot.male,
+                "female": snapshot.female, "present": snapshot.present,
+                "leave": snapshot.leave, "absent": snapshot.absent,
+            })
+
         if record is None:
+            if snapshot:
+                return finalize_metrics({
+                    "total": snapshot.total, "male": snapshot.male,
+                    "female": snapshot.female, "present": snapshot.present,
+                    "leave": snapshot.leave, "absent": snapshot.absent,
+                })
             return empty_metrics()
 
         return finalize_metrics({
-            "total": record.total,
-            "male": record.male,
-            "female": record.female,
-            "present": record.present,
-            "leave": record.leave,
-            "absent": record.absent,
+            "total": record.total, "male": record.male,
+            "female": record.female, "present": record.present,
+            "leave": record.leave, "absent": record.absent,
         })
 
     def student_metrics():
@@ -4913,6 +4929,7 @@ def institution_academic_data(request):
         StudentAttendance,
         StudentEnrollment,
         StudentEnrollmentAcademicValue,
+        StudentAttendanceSnapshot,
     )
 
     try:
@@ -5158,6 +5175,40 @@ def institution_academic_data(request):
                 for item in queryset
             ]
 
+            if not integration_enabled and (
+                not category or category.strip().lower() == "students"
+            ):
+                snapshots = StudentAttendanceSnapshot.objects.filter(
+                    institution=profile
+                )
+                if selected_date:
+                    snapshots = snapshots.filter(date=selected_date)
+                manual_student_dates = {
+                    item.date for item in queryset
+                    if item.category.strip().lower() == "students"
+                }
+                for snapshot in snapshots:
+                    if snapshot.date in manual_student_dates and snapshot.manual_override:
+                        continue
+                    if snapshot.date in manual_student_dates and not snapshot.manual_override:
+                        results = [
+                            item for item in results
+                            if not (item.get("category", "").lower() == "students"
+                                    and item.get("date") == snapshot.date.isoformat())
+                        ]
+                    results.append({
+                        "id": None, "date": snapshot.date.isoformat(),
+                        "category": "Students", "total": snapshot.total,
+                        "male": snapshot.male, "female": snapshot.female,
+                        "male_present": snapshot.male_present,
+                        "male_leave": snapshot.male_leave,
+                        "female_present": snapshot.female_present,
+                        "female_leave": snapshot.female_leave,
+                        "present": snapshot.present, "leave": snapshot.leave,
+                        "absent": snapshot.absent, "snapshot": True,
+                    })
+                results.sort(key=lambda item: (item["date"], item["category"]))
+
         if staff_integration_enabled:
             staff_categories = {
                 "teachers": "Teachers",
@@ -5380,6 +5431,11 @@ def institution_academic_data(request):
         defaults=defaults,
     )
 
+    if not integration_enabled and str(category).strip().lower() == "students":
+        StudentAttendanceSnapshot.objects.filter(
+            institution=profile, date=selected_date
+        ).update(manual_override=True)
+
     result = serialize(
         academic_data,
         use_attendance=integration_enabled,
@@ -5468,6 +5524,12 @@ def institution_attendance_weekly_holidays(request):
                 {"detail": "student_attendance_enabled must be a boolean."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        if settings_obj.student_attendance_enabled and not enabled:
+            from .student_attendance_snapshots import (
+                capture_student_attendance_snapshots,
+            )
+            capture_student_attendance_snapshots(institution)
 
         settings_obj.student_attendance_enabled = enabled
         update_fields.append("student_attendance_enabled")
