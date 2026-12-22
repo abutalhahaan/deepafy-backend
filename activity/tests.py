@@ -1,4 +1,6 @@
+from datetime import timedelta
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.conf import settings
@@ -111,6 +113,207 @@ class ActivityCentralEngineAPITests(TestCase):
         )
         self.assertEqual(response.status_code, 201, response.content.decode())
         return response.json()
+
+    def test_central_dashboard_engagement_for_personal_account(self):
+        account_type = AccountType.Type.PERSONAL
+        self.create_activity(account_type)
+
+        response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "all"},
+            **self.auth_headers(account_type),
+            HTTP_X_DEEPAFY_WORKSPACE=account_type,
+        )
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        self.assertEqual(response.data["account"]["type"], account_type)
+        self.assertEqual(
+            response.data["engagement"]["totals"],
+            {"likes": 0, "comments": 0, "shares": 0},
+        )
+
+    def test_central_dashboard_engagement_for_institution_account(self):
+        account_type = AccountType.Type.INSTITUTION
+        self.create_activity(account_type)
+
+        response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "all"},
+            **self.auth_headers(account_type),
+            HTTP_X_DEEPAFY_WORKSPACE=account_type,
+        )
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        self.assertEqual(response.data["account"]["type"], account_type)
+        self.assertEqual(
+            response.data["engagement"]["totals"],
+            {"likes": 0, "comments": 0, "shares": 0},
+        )
+
+    def test_central_dashboard_rejects_professional_workspace(self):
+        account_type = AccountType.Type.PROFESSIONAL
+
+        response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "all"},
+            **self.auth_headers(account_type),
+            HTTP_X_DEEPAFY_WORKSPACE=account_type,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_central_dashboard_rejects_invalid_period(self):
+        account_type = AccountType.Type.PERSONAL
+
+        response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "invalid"},
+            **self.auth_headers(account_type),
+            HTTP_X_DEEPAFY_WORKSPACE=account_type,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("allowed_periods", response.data)
+
+    def test_central_dashboard_requires_authentication(self):
+        response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "all"},
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_central_dashboard_counts_real_engagement(self):
+        original = self.create_activity(AccountType.Type.PERSONAL)
+        activity_id = original["id"]
+
+        like_response = self.client.post(
+            reverse("activity-like", args=[activity_id]),
+            **self.auth_headers(AccountType.Type.PROFESSIONAL),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.PROFESSIONAL,
+        )
+        self.assertEqual(like_response.status_code, 200)
+
+        comment_response = self.client.post(
+            reverse("activity-comments", args=[activity_id]),
+            data={"content": "Central dashboard test comment"},
+            content_type="application/json",
+            **self.auth_headers(AccountType.Type.INSTITUTION),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.INSTITUTION,
+        )
+        self.assertEqual(
+            comment_response.status_code,
+            201,
+            comment_response.content.decode(),
+        )
+
+        share_response = self.client.post(
+            reverse("activity-share", args=[activity_id]),
+            data={"content": "Central dashboard test share"},
+            content_type="application/json",
+            **self.auth_headers(AccountType.Type.INSTITUTION),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.INSTITUTION,
+        )
+        self.assertEqual(
+            share_response.status_code,
+            201,
+            share_response.content.decode(),
+        )
+
+        dashboard_response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "all"},
+            **self.auth_headers(AccountType.Type.PERSONAL),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.PERSONAL,
+        )
+
+        self.assertEqual(
+            dashboard_response.status_code,
+            200,
+            dashboard_response.content.decode(),
+        )
+        engagement = dashboard_response.data["engagement"]
+
+        self.assertEqual(
+            engagement["totals"],
+            {"likes": 1, "comments": 1, "shares": 1},
+        )
+        self.assertEqual(engagement["most_liked"][0]["id"], activity_id)
+        self.assertEqual(engagement["most_commented"][0]["id"], activity_id)
+        self.assertEqual(engagement["most_shared"][0]["id"], activity_id)
+
+    def test_central_dashboard_period_filters_interaction_timestamps(self):
+        original = self.create_activity(AccountType.Type.PERSONAL)
+        activity_id = original["id"]
+
+        like_response = self.client.post(
+            reverse("activity-like", args=[activity_id]),
+            **self.auth_headers(AccountType.Type.PROFESSIONAL),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.PROFESSIONAL,
+        )
+        self.assertEqual(like_response.status_code, 200)
+
+        comment_response = self.client.post(
+            reverse("activity-comments", args=[activity_id]),
+            data={"content": "Recent comment"},
+            content_type="application/json",
+            **self.auth_headers(AccountType.Type.INSTITUTION),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.INSTITUTION,
+        )
+        self.assertEqual(comment_response.status_code, 201)
+
+        share_response = self.client.post(
+            reverse("activity-share", args=[activity_id]),
+            data={"content": "Old share"},
+            content_type="application/json",
+            **self.auth_headers(AccountType.Type.INSTITUTION),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.INSTITUTION,
+        )
+        self.assertEqual(share_response.status_code, 201)
+
+        old_timestamp = timezone.now() - timedelta(days=10)
+
+        ActivityLike.objects.filter(
+            activity_id=activity_id,
+        ).update(created_at=old_timestamp)
+
+        Activity.objects.filter(
+            shared_from_id=activity_id,
+        ).update(created_at=old_timestamp)
+
+        recent_response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "7d"},
+            **self.auth_headers(AccountType.Type.PERSONAL),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.PERSONAL,
+        )
+
+        self.assertEqual(
+            recent_response.status_code,
+            200,
+            recent_response.content.decode(),
+        )
+        self.assertEqual(
+            recent_response.data["engagement"]["totals"],
+            {"likes": 0, "comments": 1, "shares": 0},
+        )
+        self.assertEqual(
+            recent_response.data["engagement"]["trend_granularity"],
+            "day",
+        )
+
+        all_response = self.client.get(
+            reverse("central-dashboard-engagement"),
+            {"period": "all"},
+            **self.auth_headers(AccountType.Type.PERSONAL),
+            HTTP_X_DEEPAFY_WORKSPACE=AccountType.Type.PERSONAL,
+        )
+
+        self.assertEqual(all_response.status_code, 200)
+        self.assertEqual(
+            all_response.data["engagement"]["totals"],
+            {"likes": 1, "comments": 1, "shares": 1},
+        )
 
     def test_create_assigns_correct_publisher_and_operator(self):
         for account_type, account_data in self.accounts.items():

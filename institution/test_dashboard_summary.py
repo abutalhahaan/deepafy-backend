@@ -22,9 +22,12 @@ class InstitutionDashboardSummaryTests(SimpleTestCase):
         self.assertEqual(response.status_code, 405)
 
 
-from datetime import date
+from datetime import date, timedelta
 
 from django.apps import apps
+
+from django.contrib.contenttypes.models import ContentType
+from activity.models import Activity, ActivityLike, ActivityComment
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
@@ -442,3 +445,286 @@ class InstitutionDashboardSummaryIntegrationTests(APITestCase):
             },
         )
 
+
+    def test_owner_sees_real_engagement_totals_and_rankings(self):
+        identity_ct = ContentType.objects.get_for_model(UserIdentity)
+
+        post_one = Activity.objects.create(
+            publisher_content_type=ContentType.objects.get_for_model(
+                self.institution, for_concrete_model=False
+            ),
+            publisher_object_id=str(self.institution.pk),
+            created_by=self.owner,
+            category="education",
+            activity_type="post",
+            content="Most liked institution post",
+            is_published=True,
+        )
+        post_two = Activity.objects.create(
+            publisher_content_type=ContentType.objects.get_for_model(
+                self.institution, for_concrete_model=False
+            ),
+            publisher_object_id=str(self.institution.pk),
+            created_by=self.owner,
+            category="education",
+            activity_type="post",
+            content="Most commented and shared institution post",
+            is_published=True,
+        )
+
+        actors = [
+            UserIdentity.objects.create(
+                email=f"dashboard-engagement-{i}@test.local",
+                username=f"dashboard_engagement_{i}",
+            )
+            for i in range(1, 5)
+        ]
+
+        for actor in actors[:3]:
+            ActivityLike.objects.create(
+                activity=post_one,
+                actor_content_type=identity_ct,
+                actor_object_id=str(actor.pk),
+                created_by=actor,
+            )
+
+        ActivityLike.objects.create(
+            activity=post_two,
+            actor_content_type=identity_ct,
+            actor_object_id=str(actors[3].pk),
+            created_by=actors[3],
+        )
+
+        ActivityComment.objects.create(
+            activity=post_one,
+            actor_content_type=identity_ct,
+            actor_object_id=str(actors[0].pk),
+            created_by=actors[0],
+            content="Comment on first post",
+        )
+
+        for actor in actors[1:3]:
+            ActivityComment.objects.create(
+                activity=post_two,
+                actor_content_type=identity_ct,
+                actor_object_id=str(actor.pk),
+                created_by=actor,
+                content="Comment on second post",
+            )
+
+        for actor in actors[1:3]:
+            Activity.objects.create(
+                publisher_content_type=identity_ct,
+                publisher_object_id=str(actor.pk),
+                created_by=actor,
+                shared_from=post_two,
+                category="personal",
+                activity_type="share",
+                content="Shared institution post",
+                is_published=True,
+            )
+
+        Activity.objects.create(
+            publisher_content_type=identity_ct,
+            publisher_object_id=str(actors[3].pk),
+            created_by=actors[3],
+            shared_from=post_one,
+            category="personal",
+            activity_type="share",
+            content="Unpublished share",
+            is_published=False,
+        )
+
+        Activity.objects.create(
+            publisher_content_type=ContentType.objects.get_for_model(
+                self.institution, for_concrete_model=False
+            ),
+            publisher_object_id=str(self.institution.pk),
+            created_by=self.owner,
+            category="education",
+            activity_type="post",
+            content="Unpublished institution post",
+            is_published=False,
+        )
+
+        self.client.force_authenticate(user=self.owner)
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        engagement = response.data["dashboards"][0]["engagement"]
+
+        self.assertEqual(
+            engagement["totals"],
+            {"likes": 4, "comments": 3, "shares": 2},
+        )
+        self.assertEqual(
+            engagement["most_liked"][0]["id"], post_one.id
+        )
+        self.assertEqual(
+            engagement["most_commented"][0]["id"], post_two.id
+        )
+        self.assertEqual(
+            engagement["most_shared"][0]["id"], post_two.id
+        )
+        self.assertEqual(
+            engagement["most_liked"][0]["like_count"], 3
+        )
+        self.assertEqual(
+            engagement["most_commented"][0]["comment_count"], 2
+        )
+        self.assertEqual(
+            engagement["most_shared"][0]["share_count"], 2
+        )
+        self.assertEqual(
+            len(engagement["most_liked"]), 2
+        )
+
+    def test_department_admin_does_not_receive_engagement_data(self):
+        admin = UserIdentity.objects.create(
+            email="dashboard-engagement-admin@test.local",
+            username="dashboard_engagement_admin",
+        )
+        InstitutionDepartmentAdmin.objects.create(
+            institution=self.institution,
+            department=self.department_a,
+            identity=admin,
+            is_active=True,
+        )
+
+        self.client.force_authenticate(user=admin)
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["role"], "DEPARTMENT_ADMIN")
+        self.assertIsNone(
+            response.data["dashboards"][0]["engagement"]
+        )
+
+
+    def test_engagement_period_filters_interactions_and_returns_trend(self):
+        institution_ct = ContentType.objects.get_for_model(
+            self.institution, for_concrete_model=False
+        )
+        identity_ct = ContentType.objects.get_for_model(UserIdentity)
+
+        post = Activity.objects.create(
+            publisher_content_type=institution_ct,
+            publisher_object_id=str(self.institution.pk),
+            created_by=self.owner,
+            category="education",
+            activity_type="post",
+            content="Period filter test post",
+            is_published=True,
+        )
+
+        actors = [
+            UserIdentity.objects.create(
+                email=f"period-test-{i}@test.local",
+                username=f"period_test_{i}",
+            )
+            for i in range(2)
+        ]
+
+        old_time = timezone.now() - timedelta(days=40)
+
+        old_like = ActivityLike.objects.create(
+            activity=post,
+            actor_content_type=identity_ct,
+            actor_object_id=str(actors[0].pk),
+            created_by=actors[0],
+        )
+        recent_like = ActivityLike.objects.create(
+            activity=post,
+            actor_content_type=identity_ct,
+            actor_object_id=str(actors[1].pk),
+            created_by=actors[1],
+        )
+
+        ActivityLike.objects.filter(pk=old_like.pk).update(
+            created_at=old_time
+        )
+
+        old_comment = ActivityComment.objects.create(
+            activity=post,
+            actor_content_type=identity_ct,
+            actor_object_id=str(actors[0].pk),
+            created_by=actors[0],
+            content="Older comment",
+        )
+        ActivityComment.objects.create(
+            activity=post,
+            actor_content_type=identity_ct,
+            actor_object_id=str(actors[1].pk),
+            created_by=actors[1],
+            content="Recent comment",
+        )
+        ActivityComment.objects.filter(pk=old_comment.pk).update(
+            created_at=old_time
+        )
+
+        old_share = Activity.objects.create(
+            publisher_content_type=identity_ct,
+            publisher_object_id=str(actors[0].pk),
+            created_by=actors[0],
+            shared_from=post,
+            category="personal",
+            activity_type="share",
+            content="Older share",
+            is_published=True,
+        )
+        Activity.objects.create(
+            publisher_content_type=identity_ct,
+            publisher_object_id=str(actors[1].pk),
+            created_by=actors[1],
+            shared_from=post,
+            category="personal",
+            activity_type="share",
+            content="Recent share",
+            is_published=True,
+        )
+        Activity.objects.filter(pk=old_share.pk).update(
+            created_at=old_time
+        )
+
+        self.client.force_authenticate(user=self.owner)
+
+        expected = {
+            "all": (2, "month"),
+            "7d": (1, "day"),
+            "30d": (1, "day"),
+            "90d": (2, "day"),
+            "6m": (2, "month"),
+            "1y": (2, "month"),
+        }
+
+        for period, (expected_count, granularity) in expected.items():
+            with self.subTest(period=period):
+                response = self.client.get(
+                    self.url, {"period": period}
+                )
+
+                self.assertEqual(
+                    response.status_code, 200, response.data
+                )
+                engagement = response.data["dashboards"][0]["engagement"]
+
+                self.assertEqual(engagement["period"], period)
+                self.assertEqual(
+                    engagement["trend_granularity"], granularity
+                )
+                self.assertEqual(
+                    engagement["totals"],
+                    {
+                        "likes": expected_count,
+                        "comments": expected_count,
+                        "shares": expected_count,
+                    },
+                )
+                self.assertEqual(len(engagement["trend"]) > 0, True)
+
+    def test_invalid_engagement_period_returns_400(self):
+        self.client.force_authenticate(user=self.owner)
+
+        response = self.client.get(self.url, {"period": "invalid"})
+
+        self.assertEqual(response.status_code, 400, response.data)

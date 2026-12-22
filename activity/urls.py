@@ -1,9 +1,15 @@
 from django.urls import path
 
 from . import views
+from .dashboard_views import central_dashboard_engagement
 
 
 urlpatterns = [
+    path(
+        "dashboard/engagement/",
+        central_dashboard_engagement,
+        name="central-dashboard-engagement",
+    ),
     path(
         "appearance/",
         views.activity_appearance,

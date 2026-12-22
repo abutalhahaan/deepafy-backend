@@ -46,6 +46,7 @@ from django.http.multipartparser import (
     MultiPartParserError,
 )
 
+from django.contrib.contenttypes.models import ContentType
 from django.http import JsonResponse
 from django.db import models, transaction
 from django.db.models import Q
@@ -99,6 +100,24 @@ from .models import (
     UserSocialMedia,
 )
 
+from .account_context import (
+    AccountContextError,
+    resolve_active_account,
+    resolve_account_for_identity,
+)
+from .relationship_service import (
+    resolve_relationship_target,
+    create_follow,
+    remove_follow,
+    is_following,
+    follow_counts,
+    followers_for,
+    following_for,
+    create_connection_request,
+    transition_connection_request,
+    connection_status as get_account_connection_status,
+)
+
 from .serializers import (
     ForgotPasswordSerializer,
     InstitutionSignupSerializer,
@@ -112,65 +131,105 @@ from .serializers import (
 )
 
 
+
+def _personal_relationship_account(identity):
+    return resolve_account_for_identity(identity, "personal")
+
+
+def _serialize_follow_account(follow, side):
+    identity = getattr(follow, side)
+    account = getattr(follow, f"{side}_account")
+
+    if account is None:
+        return serialize_identity(identity)
+
+    model_name = account._meta.model_name
+
+    if model_name == "institutionprofile":
+        account_type = "institution"
+        display_name = getattr(account, "institution_name", "")
+    elif model_name == "personalaccount":
+        account_type = "personal"
+        display_name = (
+            getattr(account, "display_name", "")
+            or getattr(account, "username", "")
+            or identity.username
+        )
+    else:
+        account_type = model_name
+        display_name = getattr(account, "name", "") or identity.username
+
+    data = serialize_identity(identity)
+    data["account"] = {
+        "id": account.pk,
+        "type": account_type,
+        "display_name": display_name,
+    }
+    return data
+
+
+def _follow_status_payload(viewer, target):
+    counts = follow_counts(target)
+    self_account = viewer["identity"].pk == target["identity"].pk
+    following = False if self_account else is_following(viewer, target)
+
+    return {
+        "success": True,
+        "status": (
+            "self" if self_account
+            else "following" if following
+            else "not_following"
+        ),
+        "is_following": following,
+        **counts,
+    }
+
+
+# Legacy Personal-account-compatible endpoints.
+
 @csrf_exempt
 def follow_create(request, following_id):
     if request.method != "POST":
-        return JsonResponse(
-            {"detail": "Method not allowed."},
-            status=405,
-        )
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
 
     follower = get_authenticated_identity(request)
-
     if follower is None:
         return JsonResponse(
             {"detail": "Authentication credentials were not provided."},
             status=401,
         )
 
-    if follower.id == following_id:
-        return JsonResponse(
-            {
-                "success": False,
-                "detail": "You cannot follow yourself.",
-            },
-            status=400,
-        )
+    try:
+        following = UserIdentity.objects.get(pk=following_id)
+    except UserIdentity.DoesNotExist:
+        return JsonResponse({"detail": "User not found."}, status=404)
 
     try:
-        following = UserIdentity.objects.get(id=following_id)
-    except UserIdentity.DoesNotExist:
-        return JsonResponse(
-            {"detail": "User not found."},
-            status=404,
-        )
-
-    follow, created = Follow.objects.get_or_create(
-        follower=follower,
-        following=following,
-    )
+        source = _personal_relationship_account(follower)
+        target = _personal_relationship_account(following)
+        follow, created = create_follow(source, target)
+    except AccountContextError as exc:
+        message = str(exc)
+        if follower.pk == following.pk:
+            message = "You cannot follow yourself."
+        return JsonResponse({"detail": message}, status=400)
 
     return JsonResponse(
         {
             "success": True,
             "status": "following",
             "created": created,
-            "follow_id": follow.id,
+            "follow_id": follow.pk,
         },
         status=201 if created else 200,
     )
 
 
-
 def follow_status(request, target_id):
     if request.method != "GET":
-        return JsonResponse(
-            {"detail": "Method not allowed."},
-            status=405,
-        )
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
 
     viewer = get_authenticated_identity(request)
-
     if viewer is None:
         return JsonResponse(
             {"detail": "Authentication credentials were not provided."},
@@ -178,48 +237,25 @@ def follow_status(request, target_id):
         )
 
     try:
-        target = UserIdentity.objects.get(id=target_id)
+        target_identity = UserIdentity.objects.get(pk=target_id)
+        viewer_account = _personal_relationship_account(viewer)
+        target_account = _personal_relationship_account(target_identity)
     except UserIdentity.DoesNotExist:
-        return JsonResponse(
-            {"detail": "User not found."},
-            status=404,
-        )
-
-    is_following = Follow.objects.filter(
-        follower=viewer,
-        following=target,
-    ).exists()
+        return JsonResponse({"detail": "User not found."}, status=404)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
 
     return JsonResponse(
-        {
-            "success": True,
-            "status": "self"
-            if viewer.id == target.id
-            else "following"
-            if is_following
-            else "not_following",
-            "is_following": is_following,
-            "followers_count": Follow.objects.filter(
-                following=target,
-            ).count(),
-            "following_count": Follow.objects.filter(
-                follower=target,
-            ).count(),
-        },
+        _follow_status_payload(viewer_account, target_account),
         status=200,
     )
 
-@csrf_exempt
 
 def followers_list(request, target_id):
     if request.method != "GET":
-        return JsonResponse(
-            {"detail": "Method not allowed."},
-            status=405,
-        )
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
 
     viewer = get_authenticated_identity(request)
-
     if viewer is None:
         return JsonResponse(
             {"detail": "Authentication credentials were not provided."},
@@ -227,26 +263,21 @@ def followers_list(request, target_id):
         )
 
     try:
-        target = UserIdentity.objects.get(id=target_id)
+        target_identity = UserIdentity.objects.get(pk=target_id)
+        target = _personal_relationship_account(target_identity)
     except UserIdentity.DoesNotExist:
-        return JsonResponse(
-            {"detail": "User not found."},
-            status=404,
-        )
+        return JsonResponse({"detail": "User not found."}, status=404)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
 
-    follows = (
-        Follow.objects
-        .filter(following=target)
-        .select_related("follower")
-    )
-
+    follows = followers_for(target)
     return JsonResponse(
         {
             "success": True,
             "count": follows.count(),
             "followers": [
-                serialize_identity(follow.follower)
-                for follow in follows
+                _serialize_follow_account(item, "follower")
+                for item in follows
             ],
         },
         status=200,
@@ -255,13 +286,9 @@ def followers_list(request, target_id):
 
 def following_list(request, target_id):
     if request.method != "GET":
-        return JsonResponse(
-            {"detail": "Method not allowed."},
-            status=405,
-        )
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
 
     viewer = get_authenticated_identity(request)
-
     if viewer is None:
         return JsonResponse(
             {"detail": "Authentication credentials were not provided."},
@@ -269,69 +296,326 @@ def following_list(request, target_id):
         )
 
     try:
-        target = UserIdentity.objects.get(id=target_id)
+        target_identity = UserIdentity.objects.get(pk=target_id)
+        target = _personal_relationship_account(target_identity)
     except UserIdentity.DoesNotExist:
-        return JsonResponse(
-            {"detail": "User not found."},
-            status=404,
-        )
+        return JsonResponse({"detail": "User not found."}, status=404)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
 
-    follows = (
-        Follow.objects
-        .filter(follower=target)
-        .select_related("following")
-    )
-
+    follows = following_for(target)
     return JsonResponse(
         {
             "success": True,
             "count": follows.count(),
             "following": [
-                serialize_identity(follow.following)
-                for follow in follows
+                _serialize_follow_account(item, "following")
+                for item in follows
             ],
         },
         status=200,
     )
 
+
 @csrf_exempt
 def follow_remove(request, following_id):
     if request.method != "DELETE":
-        return JsonResponse(
-            {"detail": "Method not allowed."},
-            status=405,
-        )
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
 
     follower = get_authenticated_identity(request)
-
     if follower is None:
         return JsonResponse(
             {"detail": "Authentication credentials were not provided."},
             status=401,
         )
 
-    deleted, _ = Follow.objects.filter(
-        follower=follower,
-        following_id=following_id,
-    ).delete()
-
-    if deleted == 0:
-        return JsonResponse(
-            {
-                "success": True,
-                "status": "not_following",
-                "already_removed": True,
-            },
-            status=200,
-        )
+    try:
+        following = UserIdentity.objects.get(pk=following_id)
+        source = _personal_relationship_account(follower)
+        target = _personal_relationship_account(following)
+        removed = remove_follow(source, target)
+    except UserIdentity.DoesNotExist:
+        return JsonResponse({"detail": "User not found."}, status=404)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
 
     return JsonResponse(
         {
             "success": True,
             "status": "not_following",
+            "already_removed": not removed,
         },
         status=200,
     )
+
+
+# Central account-aware Follow endpoints.
+
+@csrf_exempt
+@require_authentication
+def account_follow_create(request, username):
+    if request.method != "POST":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    try:
+        payload = json.loads(request.body or "{}")
+    except (ValueError, TypeError):
+        return JsonResponse({"detail": "Invalid JSON body."}, status=400)
+
+    target_type = payload.get("target_account_type")
+    if not target_type:
+        return JsonResponse(
+            {"detail": "target_account_type is required."}, status=400
+        )
+
+    try:
+        source = resolve_active_account(request)
+        target = resolve_relationship_target(username, target_type)
+        follow, created = create_follow(source, target)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = (
+            404 if "not found" in message.lower()
+            else 400
+        )
+        return JsonResponse({"detail": message}, status=status_code)
+
+    return JsonResponse(
+        {
+            "success": True,
+            "status": "following",
+            "created": created,
+            "follow_id": follow.pk,
+        },
+        status=201 if created else 200,
+    )
+
+
+@csrf_exempt
+@require_authentication
+def account_follow_remove(request, username):
+    if request.method != "DELETE":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    try:
+        payload = json.loads(request.body or "{}")
+    except (ValueError, TypeError):
+        return JsonResponse({"detail": "Invalid JSON body."}, status=400)
+
+    target_type = payload.get("target_account_type")
+    if not target_type:
+        return JsonResponse(
+            {"detail": "target_account_type is required."}, status=400
+        )
+
+    try:
+        source = resolve_active_account(request)
+        target = resolve_relationship_target(username, target_type)
+        removed = remove_follow(source, target)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=status_code)
+
+    return JsonResponse(
+        {
+            "success": True,
+            "status": "not_following",
+            "already_removed": not removed,
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@require_authentication
+def account_follow_status(request, username):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    target_type = request.GET.get("target_account_type")
+    if not target_type:
+        return JsonResponse(
+            {"detail": "target_account_type is required."}, status=400
+        )
+
+    try:
+        viewer = resolve_active_account(request)
+        target = resolve_relationship_target(username, target_type)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=status_code)
+
+    return JsonResponse(_follow_status_payload(viewer, target), status=200)
+
+
+@csrf_exempt
+@require_authentication
+
+def account_followers_list(request, username):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+    target_type = request.GET.get("target_account_type")
+    if not target_type:
+        return JsonResponse({"detail": "target_account_type is required."}, status=400)
+    try:
+        page_number = max(int(request.GET.get("page", 1)), 1)
+        page_size = min(max(int(request.GET.get("page_size", 20)), 1), 100)
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "Invalid pagination parameters."}, status=400)
+    try:
+        resolve_active_account(request)
+        target = resolve_relationship_target(username, target_type)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=status_code)
+    from django.core.paginator import Paginator
+    follows = followers_for(target)
+    paginator = Paginator(follows, page_size)
+    page = paginator.get_page(page_number)
+    return JsonResponse({
+        "success": True,
+        "count": paginator.count,
+        "followers": [_serialize_follow_account(item, "follower") for item in page.object_list],
+        "pagination": {
+            "page": page.number,
+            "page_size": page_size,
+            "total": paginator.count,
+            "total_pages": paginator.num_pages,
+            "has_next": page.has_next(),
+            "has_previous": page.has_previous(),
+        },
+    }, status=200)
+
+
+
+@csrf_exempt
+@require_authentication
+
+def account_following_list(request, username):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+    target_type = request.GET.get("target_account_type")
+    if not target_type:
+        return JsonResponse({"detail": "target_account_type is required."}, status=400)
+    try:
+        page_number = max(int(request.GET.get("page", 1)), 1)
+        page_size = min(max(int(request.GET.get("page_size", 20)), 1), 100)
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "Invalid pagination parameters."}, status=400)
+    try:
+        resolve_active_account(request)
+        target = resolve_relationship_target(username, target_type)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=status_code)
+    from django.core.paginator import Paginator
+    follows = following_for(target)
+    paginator = Paginator(follows, page_size)
+    page = paginator.get_page(page_number)
+    return JsonResponse({
+        "success": True,
+        "count": paginator.count,
+        "following": [_serialize_follow_account(item, "following") for item in page.object_list],
+        "pagination": {
+            "page": page.number,
+            "page_size": page_size,
+            "total": paginator.count,
+            "total_pages": paginator.num_pages,
+            "has_next": page.has_next(),
+            "has_previous": page.has_previous(),
+        },
+    }, status=200)
+
+
+
+def _active_account_follow_list(request, direction):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    from django.core.paginator import Paginator
+
+    try:
+        account = resolve_active_account(request)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    try:
+        page_number = max(int(request.GET.get("page", 1)), 1)
+        page_size = min(max(int(request.GET.get("page_size", 20)), 1), 100)
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "Invalid pagination parameters."}, status=400)
+
+    if direction == "followers":
+        queryset = followers_for(account)
+        side = "follower"
+    else:
+        queryset = following_for(account)
+        side = "following"
+
+    paginator = Paginator(queryset, page_size)
+    page = paginator.get_page(page_number)
+
+    return JsonResponse({
+        "success": True,
+        "active_account": {
+            "id": account["object_id"],
+            "type": account["account_type"],
+        },
+        "count": paginator.count,
+        direction: [
+            _serialize_follow_account(item, side)
+            for item in page.object_list
+        ],
+        "pagination": {
+            "page": page.number,
+            "page_size": page_size,
+            "total": paginator.count,
+            "total_pages": paginator.num_pages,
+            "has_next": page.has_next(),
+            "has_previous": page.has_previous(),
+        },
+    }, status=200)
+
+
+@csrf_exempt
+@require_authentication
+def active_account_followers_list(request):
+    return _active_account_follow_list(request, "followers")
+
+
+@csrf_exempt
+@require_authentication
+def active_account_following_list(request):
+    return _active_account_follow_list(request, "following")
+
+
+@csrf_exempt
+@require_authentication
+def account_follow_overview(request):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    try:
+        account = resolve_active_account(request)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    return JsonResponse(
+        {
+            "success": True,
+            "active_account": {
+                "id": account["object_id"],
+                "type": account["account_type"],
+            },
+            **follow_counts(account),
+        },
+        status=200,
+    )
+
 
 @csrf_exempt
 def colleague_request_create(request, receiver_id):
@@ -799,87 +1083,6 @@ def colleague_request_accept(request, colleague_id):
     )
 
 
-@csrf_exempt
-def profile_colleague_list(request, username):
-    if request.method != "GET":
-        return JsonResponse({"detail": "Method not allowed."}, status=405)
-
-    settings = ColleagueSetting.objects.first()
-
-    if settings is None or not settings.is_enabled:
-        return JsonResponse(
-            {"detail": "Colleague feature is currently disabled."},
-            status=403,
-        )
-
-    try:
-        profile_user = UserIdentity.objects.get(
-            username=username,
-            is_active=True,
-        )
-    except UserIdentity.DoesNotExist:
-        return JsonResponse(
-            {"detail": "Profile user not found."},
-            status=404,
-        )
-
-    accepted_colleagues = Colleague.objects.filter(
-        models.Q(sender=profile_user) | models.Q(receiver=profile_user),
-        request_status=Colleague.RequestStatus.ACCEPTED,
-    ).select_related("sender", "receiver")
-
-    def serialize_profile_colleague(colleague):
-        other_user = (
-            colleague.receiver
-            if colleague.sender_id == profile_user.id
-            else colleague.sender
-        )
-
-        return {
-            "colleague_id": colleague.id,
-            "user_id": other_user.id,
-            "username": other_user.username,
-            "first_name": other_user.first_name,
-            "last_name": other_user.last_name,
-            "status": colleague.status,
-            "request_status": colleague.request_status,
-            "request_type": "colleague",
-            "created_at": colleague.created_at.isoformat(),
-            "updated_at": colleague.updated_at.isoformat(),
-        }
-
-    all_colleagues = [
-        serialize_profile_colleague(colleague)
-        for colleague in accepted_colleagues
-    ]
-
-    running_colleagues = [
-        item
-        for item in all_colleagues
-        if item["status"] == Colleague.Status.RUNNING
-    ]
-
-    previous_colleagues = [
-        item
-        for item in all_colleagues
-        if item["status"] == Colleague.Status.PREVIOUS
-    ]
-
-    return JsonResponse(
-        {
-            "success": True,
-            "profile": {
-                "id": profile_user.id,
-                "username": profile_user.username,
-            },
-            "all_colleagues": all_colleagues,
-            "running_colleagues": running_colleagues,
-            "previous_colleagues": previous_colleagues,
-        },
-        status=200,
-    )
-
-
 def colleague_list(request):
     if request.method != "GET":
         return JsonResponse({"detail": "Method not allowed."}, status=405)
@@ -1064,6 +1267,257 @@ def connection_request_create(request, receiver_id):
     )
 
 
+
+@csrf_exempt
+@require_authentication
+def account_connection_request_create(request, username):
+    if request.method != "POST":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    try:
+        payload = json.loads(request.body or "{}")
+    except (ValueError, TypeError):
+        return JsonResponse({"detail": "Invalid JSON body."}, status=400)
+
+    target_type = payload.get("target_account_type")
+    if not target_type:
+        return JsonResponse(
+            {"detail": "target_account_type is required."},
+            status=400,
+        )
+
+    try:
+        sender = resolve_active_account(request)
+        receiver = resolve_relationship_target(username, target_type)
+        connection, created, status = create_connection_request(
+            sender, receiver
+        )
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=status_code)
+    except (ValueError, PermissionError) as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    return JsonResponse(
+        {
+            "success": True,
+            "status": status,
+            "created": created,
+            "connection_id": connection.pk,
+        },
+        status=201 if created else 200,
+    )
+
+
+@csrf_exempt
+@require_authentication
+def account_connection_status(request, username):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    target_type = request.GET.get("target_account_type")
+    if not target_type:
+        return JsonResponse(
+            {"detail": "target_account_type is required."},
+            status=400,
+        )
+
+    try:
+        viewer = resolve_active_account(request)
+        target = resolve_relationship_target(username, target_type)
+        result = get_account_connection_status(viewer, target)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=status_code)
+
+    return JsonResponse(
+        {
+            "success": True,
+            **result,
+        },
+        status=200,
+    )
+
+
+
+@csrf_exempt
+@require_authentication
+def institution_account_connection_list(request, username):
+    """Return accepted connections for a public Institution account."""
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    from .relationship_service import connections_for
+
+    try:
+        resolve_active_account(request)
+        target = resolve_relationship_target(username, "institution")
+    except AccountContextError as exc:
+        message = str(exc)
+        code = 404 if "not found" in message.lower() else 400
+        return JsonResponse({"detail": message}, status=code)
+
+    items = []
+    for connection in connections_for(target)["connections"]:
+        sender_is_target = (
+            connection.sender_account_content_type_id == target["content_type"].pk
+            and connection.sender_account_object_id == str(target["object_id"])
+        )
+        other_identity = connection.receiver if sender_is_target else connection.sender
+        other_account = connection.receiver_account if sender_is_target else connection.sender_account
+
+        if other_account is None:
+            account_type = "unknown"
+            display_name = other_identity.username
+            account_id = None
+        else:
+            model_name = other_account._meta.model_name
+            account_type = "institution" if model_name == "institutionprofile" else (
+                "personal" if model_name == "personalaccount" else model_name
+            )
+            display_name = (
+                getattr(other_account, "institution_name", "")
+                if model_name == "institutionprofile"
+                else getattr(other_account, "display_name", "")
+                if model_name == "personalaccount"
+                else getattr(other_account, "name", "")
+            ) or other_identity.username
+            account_id = other_account.pk
+
+        items.append({
+            "connection_id": connection.pk,
+            "user_id": other_identity.pk,
+            "username": other_identity.username,
+            "first_name": other_identity.first_name,
+            "last_name": other_identity.last_name,
+            "account": {
+                "id": account_id,
+                "type": account_type,
+                "display_name": display_name,
+            },
+            "status": connection.status,
+            "created_at": connection.created_at.isoformat(),
+        })
+
+    return JsonResponse({
+        "success": True,
+        "count": len(items),
+        "connections": items,
+    }, status=200)
+
+
+@csrf_exempt
+@require_authentication
+def account_connection_list(request):
+    """List connections belonging to the active workspace account."""
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    from django.core.paginator import Paginator
+    from .relationship_service import connections_for
+
+    try:
+        account = resolve_active_account(request)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    try:
+        page_size = min(max(int(request.GET.get("page_size", 20)), 1), 100)
+        page_numbers = {
+            "connections": max(int(request.GET.get("connections_page", 1)), 1),
+            "received_requests": max(int(request.GET.get("received_page", 1)), 1),
+            "sent_requests": max(int(request.GET.get("sent_page", 1)), 1),
+        }
+    except (TypeError, ValueError):
+        return JsonResponse({"detail": "Invalid pagination parameters."}, status=400)
+
+    datasets = connections_for(account)
+
+    def serialize_connection(connection, request_type):
+        sender_is_current = (
+            connection.sender_account_content_type_id == account["content_type"].pk
+            and connection.sender_account_object_id == str(account["object_id"])
+        )
+
+        if sender_is_current:
+            other_identity = connection.receiver
+            other_account = connection.receiver_account
+        else:
+            other_identity = connection.sender
+            other_account = connection.sender_account
+
+        if other_account is None:
+            other_account_type = "unknown"
+            display_name = other_identity.username
+            username = other_identity.username
+        else:
+            model_name = other_account._meta.model_name
+            if model_name == "institutionprofile":
+                other_account_type = "institution"
+                display_name = getattr(other_account, "institution_name", "")
+                username = getattr(other_identity, "username", "")
+            elif model_name == "personalaccount":
+                other_account_type = "personal"
+                display_name = getattr(other_account, "display_name", "")
+                username = getattr(other_account, "username", "") or other_identity.username
+            else:
+                other_account_type = model_name
+                display_name = getattr(other_account, "name", "") or other_identity.username
+                username = other_identity.username
+
+        return {
+            "connection_id": connection.pk,
+            "user_id": other_identity.pk,
+            "username": username,
+            "first_name": other_identity.first_name,
+            "last_name": other_identity.last_name,
+            "account": {
+                "id": other_account.pk if other_account is not None else None,
+                "type": other_account_type,
+                "display_name": display_name,
+            },
+            "status": connection.status,
+            "request_type": request_type,
+            "created_at": connection.created_at.isoformat(),
+        }
+
+    response_data = {
+        "success": True,
+        "active_account": {
+            "id": account["object_id"],
+            "type": account["account_type"],
+        },
+    }
+
+    for key, queryset in datasets.items():
+        paginator = Paginator(queryset, page_size)
+        page = paginator.get_page(page_numbers[key])
+
+        request_type = {
+            "connections": "connected",
+            "received_requests": "received",
+            "sent_requests": "sent",
+        }[key]
+
+        items = [
+            serialize_connection(connection, request_type)
+            for connection in page.object_list
+        ]
+
+        response_data[key] = items
+        response_data[f"{key}_pagination"] = {
+            "page": page.number,
+            "page_size": page_size,
+            "total": paginator.count,
+            "total_pages": paginator.num_pages,
+            "has_next": page.has_next(),
+            "has_previous": page.has_previous(),
+        }
+
+    return JsonResponse(response_data, status=200)
+
 @csrf_exempt
 def connection_list(request):
     if request.method != "GET":
@@ -1132,9 +1586,17 @@ def connection_list(request):
 
 
 @csrf_exempt
-def profile_connection_list(request, username):
+def profile_colleague_list(request, username):
     if request.method != "GET":
         return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    settings = ColleagueSetting.objects.first()
+
+    if settings is None or not settings.is_enabled:
+        return JsonResponse(
+            {"detail": "Colleague feature is currently disabled."},
+            status=403,
+        )
 
     try:
         profile_user = UserIdentity.objects.get(
@@ -1147,24 +1609,151 @@ def profile_connection_list(request, username):
             status=404,
         )
 
-    connections = Connection.objects.filter(
-        models.Q(sender=profile_user, status=Connection.Status.ACCEPTED)
-        | models.Q(receiver=profile_user, status=Connection.Status.ACCEPTED)
-    )
+    accepted_colleagues = Colleague.objects.filter(
+        models.Q(sender=profile_user) | models.Q(receiver=profile_user),
+        request_status=Colleague.RequestStatus.ACCEPTED,
+    ).select_related("sender", "receiver")
 
-    def serialize_connection(connection):
+    def serialize_profile_colleague(colleague):
         other_user = (
-            connection.receiver
-            if connection.sender_id == profile_user.id
-            else connection.sender
+            colleague.receiver
+            if colleague.sender_id == profile_user.id
+            else colleague.sender
         )
 
         return {
-            "connection_id": connection.id,
+            "colleague_id": colleague.id,
             "user_id": other_user.id,
             "username": other_user.username,
             "first_name": other_user.first_name,
             "last_name": other_user.last_name,
+            "status": colleague.status,
+            "request_status": colleague.request_status,
+            "request_type": "colleague",
+            "created_at": colleague.created_at.isoformat(),
+            "updated_at": colleague.updated_at.isoformat(),
+        }
+
+    all_colleagues = [
+        serialize_profile_colleague(colleague)
+        for colleague in accepted_colleagues
+    ]
+
+    running_colleagues = [
+        item
+        for item in all_colleagues
+        if item["status"] == Colleague.Status.RUNNING
+    ]
+
+    previous_colleagues = [
+        item
+        for item in all_colleagues
+        if item["status"] == Colleague.Status.PREVIOUS
+    ]
+
+    return JsonResponse(
+        {
+            "success": True,
+            "profile": {
+                "id": profile_user.id,
+                "username": profile_user.username,
+            },
+            "all_colleagues": all_colleagues,
+            "running_colleagues": running_colleagues,
+            "previous_colleagues": previous_colleagues,
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+def profile_connection_list(request, username):
+    if request.method != "GET":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    try:
+        personal_account = (
+            PersonalAccount.objects
+            .select_related("identity")
+            .get(
+                username=username,
+                is_active=True,
+                identity__is_active=True,
+            )
+        )
+    except PersonalAccount.DoesNotExist:
+        return JsonResponse(
+            {"detail": "Personal profile not found."},
+            status=404,
+        )
+
+    profile_user = personal_account.identity
+    account_content_type = ContentType.objects.get_for_model(
+        PersonalAccount,
+        for_concrete_model=False,
+    )
+
+    account_filter = (
+        models.Q(
+            sender_account_content_type=account_content_type,
+            sender_account_object_id=str(personal_account.pk),
+        )
+        | models.Q(
+            receiver_account_content_type=account_content_type,
+            receiver_account_object_id=str(personal_account.pk),
+        )
+    )
+
+    connections = (
+        Connection.objects
+        .filter(account_filter, status=Connection.Status.ACCEPTED)
+        .select_related(
+            "sender",
+            "receiver",
+            "sender_account_content_type",
+            "receiver_account_content_type",
+        )
+        .order_by("-created_at")
+    )
+
+    def serialize_connection(connection):
+        is_sender = (
+            connection.sender_account_content_type_id == account_content_type.id
+            and str(connection.sender_account_object_id) == str(personal_account.pk)
+        )
+
+        other_user = connection.receiver if is_sender else connection.sender
+        other_account = (
+            connection.receiver_account if is_sender
+            else connection.sender_account
+        )
+
+        account_data = None
+        if other_account is not None:
+            is_personal = isinstance(other_account, PersonalAccount)
+            display_name = (
+                getattr(other_account, "display_name", "")
+                or getattr(other_account, "institution_name", "")
+                or other_user.username
+                or "Deepafy User"
+            )
+            account_data = {
+                "id": other_account.pk,
+                "type": "personal" if is_personal else "institution",
+                "display_name": display_name,
+            }
+
+        return {
+            "connection_id": connection.id,
+            "user_id": other_user.id,
+            "username": (
+                getattr(other_account, "username", None)
+                if isinstance(other_account, PersonalAccount)
+                else other_user.username
+            ) or other_user.username,
+            "first_name": other_user.first_name,
+            "last_name": other_user.last_name,
+            "account": account_data,
             "status": connection.status,
             "request_type": "connected",
             "created_at": connection.created_at.isoformat(),
@@ -1175,7 +1764,9 @@ def profile_connection_list(request, username):
             "success": True,
             "profile": {
                 "id": profile_user.id,
-                "username": profile_user.username,
+                "username": personal_account.username,
+                "account_id": personal_account.pk,
+                "account_type": "personal",
             },
             "connections": [
                 serialize_connection(connection)
@@ -1184,6 +1775,7 @@ def profile_connection_list(request, username):
         },
         status=200,
     )
+
 
 def connection_status(request, target_id):
     if request.method != "GET":
@@ -1285,6 +1877,52 @@ def connection_status(request, target_id):
         },
         status=200,
     )
+
+
+@csrf_exempt
+@require_authentication
+def account_connection_request_transition(request, connection_id, action):
+    if request.method != "POST":
+        return JsonResponse({"detail": "Method not allowed."}, status=405)
+
+    if action not in {"accept", "decline", "cancel"}:
+        return JsonResponse(
+            {"detail": "Unsupported connection action."},
+            status=400,
+        )
+
+    try:
+        actor = resolve_active_account(request)
+    except AccountContextError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    try:
+        connection, result_status = transition_connection_request(
+            actor,
+            connection_id,
+            action,
+        )
+    except PermissionError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+    except AccountContextError as exc:
+        message = str(exc)
+        status_code = (
+            404 if "not found" in message.lower() else 400
+        )
+        return JsonResponse({"detail": message}, status=status_code)
+    except ValueError as exc:
+        return JsonResponse(
+            {"success": False, "detail": str(exc)},
+            status=409,
+        )
+
+    response_data = {
+        "success": True,
+        "status": result_status,
+        "connection_id": connection_id,
+    }
+
+    return JsonResponse(response_data, status=200)
 
 
 @csrf_exempt

@@ -1,4 +1,11 @@
-from django.db.models import Q
+import calendar
+from datetime import timedelta
+from django.db.models import Q, Count
+from django.db.models.functions import TruncDate, TruncMonth
+from django.contrib.contenttypes.models import ContentType
+
+from activity.models import Activity, ActivityLike, ActivityComment
+from activity.dashboard_services import get_account_engagement_summary
 from django.utils import timezone
 
 from .models import (
@@ -64,7 +71,31 @@ def _today_attendance(total, saved_statuses, is_holiday):
     }
 
 
-def _scope_summary(institution, department, is_owner):
+
+
+def _engagement_period_start(period, now):
+    if period == "all":
+        return None
+
+    if period in {"7d", "30d", "90d"}:
+        days = {"7d": 7, "30d": 30, "90d": 90}[period]
+        return now - timedelta(days=days)
+
+    months = {"6m": 6, "1y": 12}[period]
+    month_index = now.month - 1 - months
+    year = now.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(now.day, calendar.monthrange(year, month)[1])
+
+    return now.replace(year=year, month=month, day=day)
+
+
+def _engagement_summary(institution, period="all"):
+    """Use the central engagement engine for institution dashboard data."""
+    return get_account_engagement_summary(institution, period)
+
+
+def _scope_summary(institution, department, is_owner, period="all"):
     today = timezone.localdate()
     permissions = _permissions(institution, department, is_owner)
 
@@ -314,11 +345,12 @@ def _scope_summary(institution, department, is_owner):
         },
         "permissions": permissions,
         "departments": departments,
+        "engagement": _engagement_summary(institution, period) if is_owner else None,
         "generated_at": timezone.now().isoformat(),
     }
 
 
-def get_dashboard_summary(identity):
+def get_dashboard_summary(identity, period="all"):
     owner_institution = InstitutionProfile.objects.filter(
         identity=identity,
         is_active=True,
@@ -328,7 +360,7 @@ def get_dashboard_summary(identity):
         return {
             "role": "OWNER",
             "dashboards": [
-                _scope_summary(owner_institution, None, True)
+                _scope_summary(owner_institution, None, True, period)
             ],
         }
 
@@ -363,7 +395,7 @@ def get_dashboard_summary(identity):
         seen.add(key)
 
         dashboards.append(
-            _scope_summary(institution, department, False)
+            _scope_summary(institution, department, False, period)
         )
 
     return {

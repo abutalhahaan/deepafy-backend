@@ -199,6 +199,48 @@ urlpatterns = [
         name="personal-account-photos-update",
     ),
 
+    # Central Account Relationships - Follow
+    path(
+        "follows/accounts/",
+        views.account_follow_overview,
+        name="account-follow-overview",
+    ),
+    path(
+        "follows/accounts/active/followers/",
+        views.active_account_followers_list,
+        name="active-account-followers-list",
+    ),
+    path(
+        "follows/accounts/active/following/",
+        views.active_account_following_list,
+        name="active-account-following-list",
+    ),
+    path(
+        "follows/accounts/<str:username>/",
+        views.account_follow_create,
+        name="account-follow-create",
+    ),
+    path(
+        "follows/accounts/<str:username>/remove/",
+        views.account_follow_remove,
+        name="account-follow-remove",
+    ),
+    path(
+        "follows/accounts/<str:username>/status/",
+        views.account_follow_status,
+        name="account-follow-status",
+    ),
+    path(
+        "follows/accounts/<str:username>/followers/",
+        views.account_followers_list,
+        name="account-followers-list",
+    ),
+    path(
+        "follows/accounts/<str:username>/following/",
+        views.account_following_list,
+        name="account-following-list",
+    ),
+
     # Follows
     path(
         "follows/<int:following_id>/",
@@ -228,11 +270,31 @@ urlpatterns = [
 
     # Connections
     path(
+        "connections/accounts/<str:username>/request/",
+        views.account_connection_request_create,
+        name="account-connection-request-create",
+    ),
+    path(
+        "connections/accounts/<str:username>/status/",
+        views.account_connection_status,
+        name="account-connection-status",
+    ),
+    path(
         "connections/<int:receiver_id>/request/",
         views.connection_request_create,
         name="connection-request-create",
     ),
 
+    path(
+        "connections/accounts/<str:username>/",
+        views.institution_account_connection_list,
+        name="institution-account-connection-list",
+    ),
+    path(
+        "connections/accounts/",
+        views.account_connection_list,
+        name="account-connection-list",
+    ),
     path(
         "connections/",
         views.connection_list,
@@ -242,6 +304,24 @@ urlpatterns = [
         "connections/<int:target_id>/status/",
         views.connection_status,
         name="connection-status",
+    ),
+    path(
+        "connections/accounts/requests/<int:connection_id>/accept/",
+        views.account_connection_request_transition,
+        {"action": "accept"},
+        name="account-connection-request-accept",
+    ),
+    path(
+        "connections/accounts/requests/<int:connection_id>/decline/",
+        views.account_connection_request_transition,
+        {"action": "decline"},
+        name="account-connection-request-decline",
+    ),
+    path(
+        "connections/accounts/requests/<int:connection_id>/cancel/",
+        views.account_connection_request_transition,
+        {"action": "cancel"},
+        name="account-connection-request-cancel",
     ),
     path(
         "connections/<int:connection_id>/cancel/",

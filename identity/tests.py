@@ -3001,6 +3001,18 @@ class FollowAPITests(TestCase):
             email="api-following@example.com",
         )
 
+        self.follower_account = PersonalAccount.objects.create(
+            identity=self.follower,
+            display_name="API Follower",
+            username="api-follower",
+        )
+
+        self.following_account = PersonalAccount.objects.create(
+            identity=self.following,
+            display_name="API Following",
+            username="api-following",
+        )
+
         refresh = RefreshToken.for_user(self.follower)
         self.access_token = str(refresh.access_token)
 
@@ -3008,6 +3020,26 @@ class FollowAPITests(TestCase):
         return {
             "HTTP_AUTHORIZATION": f"Bearer {self.access_token}",
         }
+
+    def create_follow(self, follower, following):
+        from django.contrib.contenttypes.models import ContentType
+
+        follower_account = PersonalAccount.objects.get(identity=follower)
+        following_account = PersonalAccount.objects.get(identity=following)
+
+        content_type = ContentType.objects.get_for_model(
+            PersonalAccount,
+            for_concrete_model=False,
+        )
+
+        return Follow.objects.create(
+            follower=follower,
+            following=following,
+            follower_account_content_type=content_type,
+            follower_account_object_id=str(follower_account.pk),
+            following_account_content_type=content_type,
+            following_account_object_id=str(following_account.pk),
+        )
 
     def test_follow_create_api(self):
         response = self.client.post(
@@ -3026,10 +3058,7 @@ class FollowAPITests(TestCase):
         )
 
     def test_follow_duplicate_api(self):
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
+        self.create_follow(self.follower, self.following)
 
         response = self.client.post(
             f"/api/identity/follows/{self.following.id}/",
@@ -3068,10 +3097,7 @@ class FollowAPITests(TestCase):
         self.assertEqual(response.status_code, 404)
 
     def test_unfollow_api(self):
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
+        self.create_follow(self.follower, self.following)
 
         response = self.client.delete(
             f"/api/identity/follows/{self.following.id}/remove/",
@@ -3101,10 +3127,7 @@ class FollowAPITests(TestCase):
         self.assertEqual(response.json()["followers_count"], 0)
         self.assertEqual(response.json()["following_count"], 0)
 
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
+        self.create_follow(self.follower, self.following)
 
         response = self.client.get(
             f"/api/identity/follows/{self.following.id}/status/",
@@ -3136,10 +3159,7 @@ class FollowAPITests(TestCase):
         self.assertEqual(response.json()["detail"], "User not found.")
 
     def test_followers_list_api(self):
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
+        self.create_follow(self.follower, self.following)
 
         response = self.client.get(
             f"/api/identity/follows/{self.following.id}/followers/",
@@ -3159,10 +3179,7 @@ class FollowAPITests(TestCase):
         )
 
     def test_following_list_api(self):
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
+        self.create_follow(self.follower, self.following)
 
         response = self.client.get(
             f"/api/identity/follows/{self.follower.id}/following/",
@@ -3182,14 +3199,8 @@ class FollowAPITests(TestCase):
         )
 
     def test_followers_list_multiple_api(self):
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
-        Follow.objects.create(
-            follower=self.following,
-            following=self.follower,
-        )
+        self.create_follow(self.follower, self.following)
+        self.create_follow(self.following, self.follower)
 
         response = self.client.get(
             f"/api/identity/follows/{self.following.id}/followers/",
@@ -3253,10 +3264,7 @@ class FollowAPITests(TestCase):
         self.assertEqual(response.status_code, 401)
 
     def test_follow_status_following_count(self):
-        Follow.objects.create(
-            follower=self.follower,
-            following=self.following,
-        )
+        self.create_follow(self.follower, self.following)
 
         response = self.client.get(
             f"/api/identity/follows/{self.follower.id}/status/",

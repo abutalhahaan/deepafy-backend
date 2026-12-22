@@ -2,6 +2,8 @@ import uuid
 
 from django.contrib.auth.models import AbstractBaseUser
 from django.db import models
+from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
 
 
 class UserIdentityManager(
@@ -1137,23 +1139,44 @@ class Connection(models.Model):
         BLOCKED = "blocked", "Blocked"
 
     sender = models.ForeignKey(
-        UserIdentity,
-        on_delete=models.CASCADE,
+        UserIdentity, on_delete=models.CASCADE,
         related_name="sent_connections",
     )
-
     receiver = models.ForeignKey(
-        UserIdentity,
-        on_delete=models.CASCADE,
+        UserIdentity, on_delete=models.CASCADE,
         related_name="received_connections",
     )
 
-    status = models.CharField(
-        max_length=20,
-        choices=Status.choices,
-        default=Status.PENDING,
+    sender_account_content_type = models.ForeignKey(
+        ContentType, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="+",
+    )
+    sender_account_object_id = models.CharField(
+        max_length=64, null=True, blank=True,
+    )
+    sender_account = GenericForeignKey(
+        "sender_account_content_type",
+        "sender_account_object_id",
+        for_concrete_model=False,
     )
 
+    receiver_account_content_type = models.ForeignKey(
+        ContentType, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="+",
+    )
+    receiver_account_object_id = models.CharField(
+        max_length=64, null=True, blank=True,
+    )
+    receiver_account = GenericForeignKey(
+        "receiver_account_content_type",
+        "receiver_account_object_id",
+        for_concrete_model=False,
+    )
+
+    status = models.CharField(
+        max_length=20, choices=Status.choices,
+        default=Status.PENDING,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1161,8 +1184,74 @@ class Connection(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["sender", "receiver"],
-                name="unique_connection_request_direction",
-            )
+                condition=models.Q(
+                    sender_account_content_type__isnull=True,
+                    receiver_account_content_type__isnull=True,
+                ),
+                name="uniq_conn_legacy_pair",
+            ),
+            models.UniqueConstraint(
+                fields=[
+                    "sender_account_content_type",
+                    "sender_account_object_id",
+                    "receiver_account_content_type",
+                    "receiver_account_object_id",
+                ],
+                condition=models.Q(
+                    sender_account_content_type__isnull=False,
+                    sender_account_object_id__isnull=False,
+                    receiver_account_content_type__isnull=False,
+                    receiver_account_object_id__isnull=False,
+                ),
+                name="uniq_conn_account_pair",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        sender_account_content_type__isnull=True,
+                        sender_account_object_id__isnull=True,
+                        receiver_account_content_type__isnull=True,
+                        receiver_account_object_id__isnull=True,
+                    )
+                    | models.Q(
+                        sender_account_content_type__isnull=False,
+                        sender_account_object_id__isnull=False,
+                        receiver_account_content_type__isnull=False,
+                        receiver_account_object_id__isnull=False,
+                    )
+                ),
+                name="conn_account_refs_complete",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(sender_account_content_type__isnull=True)
+                    | ~models.Q(
+                        sender_account_content_type=models.F(
+                            "receiver_account_content_type"
+                        ),
+                        sender_account_object_id=models.F(
+                            "receiver_account_object_id"
+                        ),
+                    )
+                ),
+                name="prevent_conn_account_self",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=[
+                    "sender_account_content_type",
+                    "sender_account_object_id",
+                ],
+                name="conn_sender_account_idx",
+            ),
+            models.Index(
+                fields=[
+                    "receiver_account_content_type",
+                    "receiver_account_object_id",
+                ],
+                name="conn_receiver_account_idx",
+            ),
         ]
         ordering = ["-created_at"]
 
@@ -1224,15 +1313,38 @@ class Colleague(models.Model):
 
 class Follow(models.Model):
     follower = models.ForeignKey(
-        UserIdentity,
-        on_delete=models.CASCADE,
+        UserIdentity, on_delete=models.CASCADE,
         related_name="following",
     )
-
     following = models.ForeignKey(
-        UserIdentity,
-        on_delete=models.CASCADE,
+        UserIdentity, on_delete=models.CASCADE,
         related_name="followers",
+    )
+
+    follower_account_content_type = models.ForeignKey(
+        ContentType, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="+",
+    )
+    follower_account_object_id = models.CharField(
+        max_length=64, null=True, blank=True,
+    )
+    follower_account = GenericForeignKey(
+        "follower_account_content_type",
+        "follower_account_object_id",
+        for_concrete_model=False,
+    )
+
+    following_account_content_type = models.ForeignKey(
+        ContentType, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="+",
+    )
+    following_account_object_id = models.CharField(
+        max_length=64, null=True, blank=True,
+    )
+    following_account = GenericForeignKey(
+        "following_account_content_type",
+        "following_account_object_id",
+        for_concrete_model=False,
     )
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -1241,17 +1353,85 @@ class Follow(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["follower", "following"],
-                name="unique_follow_relationship",
+                condition=models.Q(
+                    follower_account_content_type__isnull=True,
+                    following_account_content_type__isnull=True,
+                ),
+                name="uniq_follow_legacy_pair",
+            ),
+            models.UniqueConstraint(
+                fields=[
+                    "follower_account_content_type",
+                    "follower_account_object_id",
+                    "following_account_content_type",
+                    "following_account_object_id",
+                ],
+                condition=models.Q(
+                    follower_account_content_type__isnull=False,
+                    follower_account_object_id__isnull=False,
+                    following_account_content_type__isnull=False,
+                    following_account_object_id__isnull=False,
+                ),
+                name="uniq_follow_account_pair",
             ),
             models.CheckConstraint(
-                condition=~models.Q(follower=models.F("following")),
-                name="prevent_self_follow",
+                condition=(
+                    models.Q(
+                        follower_account_content_type__isnull=True,
+                        follower_account_object_id__isnull=True,
+                        following_account_content_type__isnull=True,
+                        following_account_object_id__isnull=True,
+                    )
+                    | models.Q(
+                        follower_account_content_type__isnull=False,
+                        follower_account_object_id__isnull=False,
+                        following_account_content_type__isnull=False,
+                        following_account_object_id__isnull=False,
+                    )
+                ),
+                name="follow_account_refs_complete",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(follower_account_content_type__isnull=True)
+                    | ~models.Q(
+                        follower_account_content_type=models.F(
+                            "following_account_content_type"
+                        ),
+                        follower_account_object_id=models.F(
+                            "following_account_object_id"
+                        ),
+                    )
+                ),
+                name="prevent_follow_account_self",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(
+                    follower=models.F("following"),
+                    follower_account_content_type__isnull=True,
+                    following_account_content_type__isnull=True,
+                ),
+                name="prevent_legacy_follow_self",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=[
+                    "follower_account_content_type",
+                    "follower_account_object_id",
+                ],
+                name="follow_follower_account_idx",
+            ),
+            models.Index(
+                fields=[
+                    "following_account_content_type",
+                    "following_account_object_id",
+                ],
+                name="follow_following_account_idx",
             ),
         ]
         ordering = ["-created_at"]
 
     def __str__(self):
-        return (
-            f"{self.follower.user_id} -> "
-            f"{self.following.user_id}"
-        )
+        return f"{self.follower.user_id} -> {self.following.user_id}"
+
