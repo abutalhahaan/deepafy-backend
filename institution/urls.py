@@ -238,6 +238,11 @@ urlpatterns = [
         name="institution-academic-data",
     ),
     path(
+        "profile/username/<str:username>/academic-data/",
+        institution_academic_data,
+        name="institution-academic-data-public",
+    ),
+    path(
         "sessions/",
         institution_academic_sessions,
         name="institution-academic-sessions",

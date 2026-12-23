@@ -4907,8 +4907,8 @@ def institution_academic_overview(request, username):
 
 @api_view(["GET", "POST", "PUT"])
 @authentication_classes([JWTAuthentication])
-@permission_classes([IsAuthenticated])
-def institution_academic_data(request):
+@permission_classes([AllowAny])
+def institution_academic_data(request, username=None):
     """
     GET:
         Return academic data for the authenticated institution.
@@ -4932,16 +4932,46 @@ def institution_academic_data(request):
         StudentAttendanceSnapshot,
     )
 
-    try:
-        profile = InstitutionProfile.objects.get(
-            identity=request.user,
-            is_active=True,
-        )
-    except InstitutionProfile.DoesNotExist:
-        return Response(
-            {"detail": "Institution profile not found."},
-            status=404,
-        )
+    if username:
+        try:
+            profile = InstitutionProfile.objects.select_related(
+                "identity"
+            ).get(
+                identity__username=username,
+                identity__is_active=True,
+                is_active=True,
+            )
+        except InstitutionProfile.DoesNotExist:
+            return Response(
+                {"detail": "Institution profile not found."},
+                status=404,
+            )
+    else:
+        if not request.user.is_authenticated:
+            return Response(
+                {"detail": "Authentication required."},
+                status=401,
+            )
+        try:
+            profile = InstitutionProfile.objects.get(
+                identity=request.user,
+                is_active=True,
+            )
+        except InstitutionProfile.DoesNotExist:
+            return Response(
+                {"detail": "Institution profile not found."},
+                status=404,
+            )
+
+    if request.method != "GET":
+        if (
+            not request.user.is_authenticated
+            or request.user.pk != profile.identity_id
+        ):
+            return Response(
+                {"detail": "Only the institution owner can modify academic data."},
+                status=403,
+            )
 
     settings_obj, _ = InstitutionAttendanceSettings.objects.get_or_create(
         institution=profile,
