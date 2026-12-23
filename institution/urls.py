@@ -77,6 +77,7 @@ from .views import (
     institution_grade_range_detail,
     institution_grade_scale_versions,
     institution_grade_scale_activate_version,
+    institution_attendance_details_public,
 )
 
 
@@ -126,6 +127,11 @@ urlpatterns = [
         "profile/username/<str:username>/selected-departments/",
         institution_selected_departments_public,
         name="institution-selected-departments-public",
+    ),
+    path(
+        "profile/username/<str:username>/attendance/details/",
+        institution_attendance_details_public,
+        name="institution-attendance-details-public",
     ),
     path(
         "profile/username/<str:username>/attendance/weekly-holidays/",

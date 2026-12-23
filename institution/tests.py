@@ -6095,3 +6095,144 @@ class InstitutionAcademicOverviewAttendanceIntegrationTests(APITestCase):
                 institution=self.institution
             ).exists()
         )
+
+class InstitutionAttendanceDetailsVisibilityTests(APITestCase):
+    def setUp(self):
+        country_model = apps.get_model("organization", "Country")
+        region_model = country_model._meta.get_field(
+            "region"
+        ).remote_field.model
+
+        region = region_model.objects.create(
+            name="Attendance Details Test Region"
+        )
+        country = country_model.objects.create(
+            region=region,
+            name="Attendance Details Test Country",
+            code="ADT",
+        )
+
+        group = InstitutionTypeGroup.objects.create(
+            name="Attendance Details Test Group"
+        )
+        institution_type = InstitutionType.objects.create(
+            group=group,
+            name="Attendance Details Test Type",
+        )
+
+        self.owner = UserIdentity.objects.create(
+            email="details-owner@example.com",
+            username="details_owner",
+        )
+        self.admin = UserIdentity.objects.create(
+            email="details-admin@example.com",
+            username="details_admin",
+        )
+        self.other = UserIdentity.objects.create(
+            email="details-other@example.com",
+            username="details_other",
+        )
+
+        self.institution = InstitutionProfile.objects.create(
+            identity=self.owner,
+            institution_name="Attendance Details Institution",
+            institution_type=institution_type,
+            country=country,
+        )
+
+        self.department = Department.objects.create(
+            name="Attendance Details Department"
+        )
+        InstitutionDepartmentAdmin.objects.create(
+            institution=self.institution,
+            department=self.department,
+            identity=self.admin,
+            assigned_by=self.owner,
+            is_active=True,
+        )
+
+        self.settings = InstitutionAttendanceSettings.objects.create(
+            institution=self.institution,
+            attendance_details_visibility="PUBLIC",
+            student_attendance_enabled=False,
+            staff_attendance_enabled=False,
+        )
+
+        self.url = reverse(
+            "institution-attendance-details-public",
+            kwargs={"username": self.owner.username},
+        )
+
+    def test_public_visibility_allows_anonymous_request(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(
+            self.url,
+            {"category": "students", "status": "P"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data["available"])
+        self.assertEqual(response.data["results"], [])
+
+    def test_owner_only_blocks_anonymous_and_allows_owner(self):
+        self.settings.attendance_details_visibility = "OWNER_ONLY"
+        self.settings.save(update_fields=["attendance_details_visibility"])
+
+        self.client.force_authenticate(user=None)
+        denied = self.client.get(
+            self.url,
+            {"category": "students", "status": "P"},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        self.client.force_authenticate(user=self.owner)
+        allowed = self.client.get(
+            self.url,
+            {"category": "students", "status": "P"},
+        )
+        self.assertEqual(allowed.status_code, 200)
+
+    def test_admin_only_allows_active_department_admin(self):
+        self.settings.attendance_details_visibility = "ADMIN_ONLY"
+        self.settings.save(update_fields=["attendance_details_visibility"])
+
+        self.client.force_authenticate(user=self.admin)
+        allowed = self.client.get(
+            self.url,
+            {"category": "students", "status": "P"},
+        )
+        self.assertEqual(allowed.status_code, 200)
+
+        self.client.force_authenticate(user=self.other)
+        denied = self.client.get(
+            self.url,
+            {"category": "students", "status": "P"},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+    def test_staff_integration_off_returns_no_person_details(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(
+            self.url,
+            {"category": "teachers", "status": "P"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data["available"])
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+
+    def test_invalid_category_and_status_are_rejected(self):
+        invalid_category = self.client.get(
+            self.url,
+            {"category": "parents", "status": "P"},
+        )
+        self.assertEqual(invalid_category.status_code, 400)
+
+        invalid_status = self.client.get(
+            self.url,
+            {"category": "students", "status": "X"},
+        )
+        self.assertEqual(invalid_status.status_code, 400)

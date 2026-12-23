@@ -1214,6 +1214,22 @@ class InstitutionAttendanceSettings(models.Model):
         default=False,
     )
 
+    ATTENDANCE_DETAILS_PUBLIC = "PUBLIC"
+    ATTENDANCE_DETAILS_OWNER_ONLY = "OWNER_ONLY"
+    ATTENDANCE_DETAILS_ADMIN_ONLY = "ADMIN_ONLY"
+
+    ATTENDANCE_DETAILS_VISIBILITY_CHOICES = [
+        (ATTENDANCE_DETAILS_PUBLIC, "Public"),
+        (ATTENDANCE_DETAILS_OWNER_ONLY, "Owner Only"),
+        (ATTENDANCE_DETAILS_ADMIN_ONLY, "Admin Only"),
+    ]
+
+    attendance_details_visibility = models.CharField(
+        max_length=20,
+        choices=ATTENDANCE_DETAILS_VISIBILITY_CHOICES,
+        default=ATTENDANCE_DETAILS_PUBLIC,
+    )
+
     default_staff_in_time = models.TimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(
