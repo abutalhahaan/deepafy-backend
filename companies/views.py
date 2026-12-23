@@ -173,6 +173,7 @@ def _company_data(company):
     return {
         "id": company.id,
         "company_id": str(company.company_id),
+        "cguid": f"CGUID-{company.pk:06d}",
         "name": company.name,
         "company_type": company.company_type,
         "country": company.country,

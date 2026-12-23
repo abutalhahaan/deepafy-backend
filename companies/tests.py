@@ -44,6 +44,22 @@ class CompanyModelTests(TestCase):
             self.organization.company_id,
         )
 
+    def test_company_api_returns_sequential_cguid(self):
+        response = self.client.get("/api/organizations/")
+
+        self.assertEqual(response.status_code, 200)
+
+        company_data = next(
+            item
+            for item in response.json()["results"]
+            if item["id"] == self.organization.id
+        )
+
+        self.assertEqual(
+            company_data["cguid"],
+            f"CGUID-{self.organization.pk:06d}",
+        )
+
     def test_organization_string(self):
         self.assertEqual(
             str(self.organization),
