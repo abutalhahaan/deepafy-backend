@@ -819,3 +819,132 @@ class DmailWorkspaceIsolationTests(TestCase):
                 account_type="personal",
             ).is_primary
         )
+
+
+    def test_personal_and_institution_dmail_are_isolated(self):
+        personal = UserIdentity.objects.create(
+            first_name="Personal",
+            last_name="User",
+            username="separate_personal",
+            email="separate_personal@example.com",
+            is_active=True,
+        )
+        institution = UserIdentity.objects.create(
+            first_name="Institution",
+            last_name="Account",
+            username="separate_institution",
+            email="separate_institution@example.com",
+            is_active=True,
+        )
+
+        AccountType.objects.create(
+            identity=personal,
+            account_type=AccountType.Type.PERSONAL,
+            is_primary=True,
+            is_active=True,
+        )
+        AccountType.objects.create(
+            identity=institution,
+            account_type=AccountType.Type.INSTITUTION,
+            is_primary=True,
+            is_active=True,
+        )
+
+        self.authenticate(personal)
+
+        send_response = self.client.post(
+            "/api/core/messaging/send/",
+            {
+                "receiver": institution.username,
+                "subject": "Personal to Institution",
+                "body": "Message for institution inbox.",
+            },
+            format="json",
+            HTTP_X_DEEPAFY_WORKSPACE="personal",
+        )
+
+        self.assertEqual(send_response.status_code, 201)
+
+        original = Dmail.objects.get(
+            sender=personal,
+            receiver=institution,
+            subject="Personal to Institution",
+        )
+
+        personal_sent = DmailMailbox.objects.get(
+            dmail=original,
+            user=personal,
+        )
+        institution_inbox = DmailMailbox.objects.get(
+            dmail=original,
+            user=institution,
+        )
+
+        self.assertEqual(personal_sent.account_type, "personal")
+        self.assertEqual(personal_sent.folder, "sent")
+        self.assertEqual(institution_inbox.account_type, "institution")
+        self.assertEqual(institution_inbox.folder, "inbox")
+
+        self.authenticate(institution)
+
+        institution_inbox_response = self.client.get(
+            "/api/core/messaging/inbox/",
+            HTTP_X_DEEPAFY_WORKSPACE="institution",
+        )
+        self.assertEqual(institution_inbox_response.status_code, 200)
+        self.assertIn(
+            "Personal to Institution",
+            str(institution_inbox_response.data),
+        )
+
+        institution_personal_inbox = self.client.get(
+            "/api/core/messaging/inbox/",
+            HTTP_X_DEEPAFY_WORKSPACE="personal",
+        )
+        self.assertEqual(institution_personal_inbox.status_code, 403)
+
+        reply_response = self.client.post(
+            f"/api/core/messaging/{original.id}/reply/",
+            {"body": "Institution reply to personal."},
+            format="json",
+            HTTP_X_DEEPAFY_WORKSPACE="institution",
+        )
+        self.assertEqual(reply_response.status_code, 201)
+
+        reply = Dmail.objects.get(
+            sender=institution,
+            receiver=personal,
+            parent=original,
+        )
+
+        institution_sent = DmailMailbox.objects.get(
+            dmail=reply,
+            user=institution,
+        )
+        personal_inbox = DmailMailbox.objects.get(
+            dmail=reply,
+            user=personal,
+        )
+
+        self.assertEqual(institution_sent.account_type, "institution")
+        self.assertEqual(institution_sent.folder, "sent")
+        self.assertEqual(personal_inbox.account_type, "personal")
+        self.assertEqual(personal_inbox.folder, "inbox")
+
+        self.authenticate(personal)
+
+        personal_inbox_response = self.client.get(
+            "/api/core/messaging/inbox/",
+            HTTP_X_DEEPAFY_WORKSPACE="personal",
+        )
+        self.assertEqual(personal_inbox_response.status_code, 200)
+        self.assertIn(
+            "Institution reply to personal.",
+            str(personal_inbox_response.data),
+        )
+
+        personal_institution_inbox = self.client.get(
+            "/api/core/messaging/inbox/",
+            HTTP_X_DEEPAFY_WORKSPACE="institution",
+        )
+        self.assertEqual(personal_institution_inbox.status_code, 403)

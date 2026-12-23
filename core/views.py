@@ -43,6 +43,26 @@ from identity.workspace_context import resolve_active_workspace
 from notifications.services import create_notification
 
 
+def _resolve_dmail_mailbox_account_type(receiver, sender_account_type):
+    from identity.models import AccountType
+
+    active_types = list(
+        AccountType.objects.filter(
+            identity=receiver,
+            is_active=True,
+        ).values_list("account_type", flat=True)
+    )
+
+    if sender_account_type in active_types:
+        return sender_account_type, None
+    if len(active_types) == 1:
+        return active_types[0], None
+    if not active_types:
+        return None, "Receiver has no active account."
+    return None, "Receiver has multiple active accounts; account context is ambiguous."
+
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def personal_font_styles(request):
@@ -746,6 +766,7 @@ def messaging_appearance(request):
         "success": True,
         "account_type": account_type,
         "background_color": appearance.background_color,
+        "background_opacity": appearance.background_opacity,
         "background_image": (
             request.build_absolute_uri(appearance.background_image.url)
             if appearance.background_image
@@ -779,6 +800,18 @@ def messaging_appearance_update(request):
     tab_color = request.data.get("tab_color")
     messaging_font_family = request.data.get("messaging_font_family")
 
+    background_opacity = request.data.get("background_opacity")
+
+    if background_opacity is not None:
+        try:
+            background_opacity = int(background_opacity)
+        except (TypeError, ValueError):
+            return Response({"detail": "Invalid background_opacity."}, status=400)
+
+        if not 0 <= background_opacity <= 100:
+            return Response({"detail": "background_opacity must be between 0 and 100."}, status=400)
+
+
     if not background_color:
         return Response({"detail": "background_color is required."}, status=400)
 
@@ -802,7 +835,18 @@ def messaging_appearance_update(request):
     if messaging_font_family:
         appearance.messaging_font_family = messaging_font_family
 
-    appearance.save(update_fields=["background_color", "background_visual_priority", "tab_color_enabled", "tab_color", "messaging_font_family", "updated_at"])
+    if background_opacity is not None:
+        appearance.background_opacity = background_opacity
+
+    appearance.save(update_fields=[
+        "background_color",
+        "background_visual_priority",
+        "tab_color_enabled",
+        "tab_color",
+        "messaging_font_family",
+        "background_opacity",
+        "updated_at",
+    ])
 
     return Response({
         "success": True,
@@ -1535,7 +1579,7 @@ def dmail_mailbox_move(request, message_id):
         .filter(
             dmail_id=message_id,
             user=identity,
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .first()
     )
@@ -1590,7 +1634,7 @@ def dmail_inbox(request):
         .filter(
             user=identity,
             folder="inbox",
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .select_related(
             "dmail",
@@ -1670,7 +1714,7 @@ def dmail_mailbox_list(request):
         .filter(
             user=identity,
             folder=folder,
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .select_related(
             "dmail",
@@ -1800,6 +1844,18 @@ def dmail_send(request):
             status=400,
         )
 
+    receiver_account_type, receiver_error = (
+        _resolve_dmail_mailbox_account_type(
+            receiver,
+            account_type.account_type,
+        )
+    )
+    if receiver_error:
+        return Response(
+            {"success": False, "detail": receiver_error},
+            status=400,
+        )
+
     dmail = Dmail.objects.create(
         sender=identity,
         receiver=receiver,
@@ -1812,6 +1868,7 @@ def dmail_send(request):
     DmailMailbox.objects.create(
         dmail=dmail,
         user=identity,
+        account_type=account_type.account_type,
         folder="sent",
         is_read=True,
     )
@@ -1819,6 +1876,7 @@ def dmail_send(request):
     DmailMailbox.objects.create(
         dmail=dmail,
         user=receiver,
+        account_type=receiver_account_type,
         folder="inbox",
         is_read=False,
     )
@@ -1891,14 +1949,18 @@ def dmail_reply(request, message_id):
             status=400,
         )
 
+    has_access = DmailMailbox.objects.filter(
+        dmail_id=message_id,
+        user=identity,
+        account_type=account_type.account_type,
+    ).exists()
+
     parent = (
         Dmail.objects
         .select_related("sender", "receiver")
-        .filter(
-            id=message_id,
-            account_type=account_type.account_type,
-        )
+        .filter(id=message_id)
         .first()
+        if has_access else None
     )
 
     if parent is None:
@@ -1942,6 +2004,18 @@ def dmail_reply(request, message_id):
             status=400,
         )
 
+    receiver_account_type, receiver_error = (
+        _resolve_dmail_mailbox_account_type(
+            receiver,
+            account_type.account_type,
+        )
+    )
+    if receiver_error:
+        return Response(
+            {"success": False, "detail": receiver_error},
+            status=400,
+        )
+
     thread_id = parent.thread_id or uuid.uuid4()
 
     dmail = Dmail.objects.create(
@@ -1961,6 +2035,7 @@ def dmail_reply(request, message_id):
     DmailMailbox.objects.create(
         dmail=dmail,
         user=identity,
+        account_type=account_type.account_type,
         folder="sent",
         is_read=True,
     )
@@ -1968,6 +2043,7 @@ def dmail_reply(request, message_id):
     DmailMailbox.objects.create(
         dmail=dmail,
         user=receiver,
+        account_type=receiver_account_type,
         folder="inbox",
         is_read=False,
     )
@@ -2042,14 +2118,18 @@ def dmail_thread(request, message_id):
             status=400,
         )
 
+    has_access = DmailMailbox.objects.filter(
+        dmail_id=message_id,
+        user=identity,
+        account_type=account_type.account_type,
+    ).exists()
+
     message = (
         Dmail.objects
         .select_related("sender", "receiver")
-        .filter(
-            id=message_id,
-            account_type=account_type.account_type,
-        )
+        .filter(id=message_id)
         .first()
+        if has_access else None
     )
 
     if message is None:
@@ -2076,9 +2156,11 @@ def dmail_thread(request, message_id):
         Dmail.objects
         .select_related("sender", "receiver")
         .filter(
-            account_type=account_type.account_type,
             thread_id=thread_id,
+            mailboxes__user=identity,
+            mailboxes__account_type=account_type.account_type,
         )
+        .distinct()
         .order_by("created_at", "id")
     )
 
@@ -2140,7 +2222,7 @@ def dmail_sent(request):
         .filter(
             user=identity,
             folder="sent",
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .select_related(
             "dmail",
@@ -2258,6 +2340,7 @@ def dmail_draft_save(request):
     DmailMailbox.objects.create(
         dmail=dmail,
         user=identity,
+        account_type=account_type.account_type,
         folder="draft",
         is_read=True,
     )
@@ -2313,7 +2396,7 @@ def dmail_draft_list(request):
         .filter(
             user=identity,
             folder="draft",
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .select_related(
             "dmail",
@@ -2393,7 +2476,7 @@ def dmail_draft_update(request, draft_id):
             dmail_id=draft_id,
             user=identity,
             folder="draft",
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .first()
     )
@@ -2510,7 +2593,7 @@ def dmail_draft_delete(request, draft_id):
             dmail_id=draft_id,
             user=identity,
             folder="draft",
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .first()
     )
@@ -2572,7 +2655,7 @@ def dmail_draft_send(request, draft_id):
             dmail_id=draft_id,
             user=identity,
             folder="draft",
-            dmail__account_type=account_type.account_type,
+            account_type=account_type.account_type,
         )
         .first()
     )
@@ -2598,6 +2681,18 @@ def dmail_draft_send(request, draft_id):
             status=400,
         )
 
+    receiver_account_type, receiver_error = (
+        _resolve_dmail_mailbox_account_type(
+            receiver,
+            account_type.account_type,
+        )
+    )
+    if receiver_error:
+        return Response(
+            {"success": False, "detail": receiver_error},
+            status=400,
+        )
+
     if not dmail.subject and not dmail.body:
         return Response(
             {
@@ -2620,6 +2715,7 @@ def dmail_draft_send(request, draft_id):
     DmailMailbox.objects.create(
         dmail=dmail,
         user=receiver,
+        account_type=receiver_account_type,
         folder="inbox",
         is_read=False,
     )

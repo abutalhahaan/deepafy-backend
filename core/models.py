@@ -914,6 +914,7 @@ class MessagingAppearance(TimeStampedModel):
         ("personal", "Personal"),
         ("professional", "Professional"),
         ("company", "Company"),
+        ("institution", "Institution"),
     ]
 
     identity = models.ForeignKey(
@@ -931,6 +932,8 @@ class MessagingAppearance(TimeStampedModel):
         max_length=20,
         default="#f8fbff",
     )
+
+    background_opacity = models.PositiveSmallIntegerField(default=70)
 
     background_image = models.ImageField(
         upload_to="messaging_backgrounds/",
@@ -1171,6 +1174,13 @@ class DmailMailbox(TimeStampedModel):
         "identity.UserIdentity",
         on_delete=models.CASCADE,
         related_name="dmail_mailboxes",
+    )
+
+    account_type = models.CharField(
+        max_length=20,
+        choices=Dmail.ACCOUNT_TYPES,
+        null=True,
+        blank=True,
     )
 
     folder = models.CharField(
