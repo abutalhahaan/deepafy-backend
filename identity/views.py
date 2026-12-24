@@ -86,6 +86,8 @@ from .models import (
     Language,
     Skill,
     PersonalAccount,
+    FreeTimeActivity,
+    PersonalFreeTimeActivity,
     PersonalContact,
     PersonalHighestAcademicBackground,
     PersonalLanguage,
@@ -3612,6 +3614,7 @@ def personal_appearance_settings_update(request, identity_id):
         "personalResponsibilitiesTransparent",
         "futureGoalsTransparent",
         "skillsTransparent",
+        "languagesTransparent",
         "academicBackgroundTransparent",
         "jobInterestsTransparent",
     }
@@ -5868,57 +5871,62 @@ def serialize_skill(skill):
 @csrf_exempt
 @require_http_methods(["POST"])
 def skill_create(request):
-    try:
-        data = json.loads(request.body or "{}")
-
-        name = data.get("name", "").strip()
-        slug = data.get("slug", "").strip()
-
-        if not name:
-            return JsonResponse(
-                {"detail": "Skill name is required."},
-                status=400,
+    return JsonResponse(
+        {
+            "detail": (
+                "This endpoint is deprecated. "
+                "Use the authenticated personal account skills API."
             )
-
-        if not slug:
-            return JsonResponse(
-                {"detail": "Skill slug is required."},
-                status=400,
-            )
-
-        if Skill.objects.filter(name=name).exists():
-            return JsonResponse(
-                {"detail": "This skill already exists."},
-                status=400,
-            )
-
-        if Skill.objects.filter(slug=slug).exists():
-            return JsonResponse(
-                {"detail": "This skill slug already exists."},
-                status=400,
-            )
-
-        skill = Skill.objects.create(
-            name=name,
-            slug=slug,
-            is_active=data.get("is_active", True),
-        )
-
-        return JsonResponse(
-            serialize_skill(skill),
-            status=201,
-        )
-
-    except json.JSONDecodeError:
-        return JsonResponse(
-            {"detail": "Invalid JSON."},
-            status=400,
-        )
+        },
+        status=410,
+    )
 
 
 @require_http_methods(["GET"])
 def skill_list(request):
-    skills = Skill.objects.all()
+    query = request.GET.get("q", "").strip()
+
+    skills = Skill.objects.filter(is_active=True)
+
+    if query:
+        import re
+
+        from django.db.models import (
+            Case,
+            IntegerField,
+            Value,
+            When,
+        )
+
+        word_pattern = (
+            r"(^|[^a-zA-Z0-9])"
+            + re.escape(query)
+        )
+
+        skills = (
+            skills.filter(name__icontains=query)
+            .annotate(
+                search_rank=Case(
+                    When(
+                        name__iexact=query,
+                        then=Value(0),
+                    ),
+                    When(
+                        name__istartswith=query,
+                        then=Value(1),
+                    ),
+                    When(
+                        name__iregex=word_pattern,
+                        then=Value(2),
+                    ),
+                    default=Value(3),
+                    output_field=IntegerField(),
+                )
+            )
+            .order_by("search_rank", "name")[:10]
+        )
+    else:
+        skills = skills.order_by("name")[:10]
 
     results = [
         serialize_skill(skill)
@@ -5934,6 +5942,110 @@ def skill_list(request):
 
 
 # Languages
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def language_catalog(request):
+    """
+    Global language catalog.
+    GET: Search active languages.
+    POST: Add a language to the shared catalog.
+    """
+    if request.method == "GET":
+        from django.db.models import Case, When, Value, IntegerField, Q
+
+        search = request.GET.get("search", "").strip()
+        queryset = Language.objects.filter(is_active=True)
+
+        if search:
+            normalized = search.casefold()
+
+            alias_names = {
+                "ban": ["Bangla", "Bengali"],
+                "bang": ["Bangla", "Bengali"],
+                "beng": ["Bengali", "Bangla"],
+                "eng": ["English"],
+            }
+
+            aliases = alias_names.get(normalized, [])
+
+            search_filter = Q(name__icontains=search)
+
+            if aliases:
+                search_filter |= Q(name__in=aliases)
+
+            queryset = queryset.filter(search_filter).annotate(
+                search_priority=Case(
+                    When(name__iexact=search, then=Value(0)),
+                    When(name__in=aliases, then=Value(1)),
+                    When(name__istartswith=search, then=Value(2)),
+                    default=Value(3),
+                    output_field=IntegerField(),
+                )
+            ).order_by("search_priority", "name")
+
+        else:
+            queryset = queryset.order_by("name")
+
+        results = list(
+            queryset.values("id", "name", "code")[:20]
+        )
+        return JsonResponse({"count": len(results), "results": results})
+
+    identity = get_authenticated_identity(request)
+    if identity is None:
+        return JsonResponse(
+            {"detail": "Authentication credentials were not provided."},
+            status=401,
+        )
+
+    if not PersonalAccount.objects.filter(
+        identity=identity, is_active=True
+    ).exists():
+        return JsonResponse(
+            {"detail": "An active Personal Account is required."},
+            status=403,
+        )
+
+    try:
+        payload = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"detail": "Invalid JSON."}, status=400)
+
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return JsonResponse({"detail": "Language name is required."}, status=400)
+    if len(name) > 100:
+        return JsonResponse({"detail": "Language name is too long."}, status=400)
+
+    existing = Language.objects.filter(name__iexact=name).first()
+    if existing:
+        if not existing.is_active:
+            existing.is_active = True
+            existing.save(update_fields=["is_active", "updated_at"])
+        return JsonResponse(
+            {"id": existing.id, "name": existing.name, "code": existing.code,
+             "existing": True},
+            status=200,
+        )
+
+    from django.utils.text import slugify
+
+    base_code = slugify(name).replace("-", "_")[:20] or "language"
+    code = base_code
+    suffix = 1
+    while Language.objects.filter(code__iexact=code).exists():
+        suffix += 1
+        tail = f"_{suffix}"
+        code = f"{base_code[:20-len(tail)]}{tail}"
+
+    language = Language.objects.create(name=name, code=code)
+    return JsonResponse(
+        {"id": language.id, "name": language.name, "code": language.code,
+         "existing": False},
+        status=201,
+    )
+
 
 @csrf_exempt
 @require_http_methods(["GET", "POST"])
@@ -5968,6 +6080,10 @@ def languages(request, personal_account_id):
                 "language_name": item.language.name,
                 "language_code": item.language.code,
                 "proficiency": item.proficiency,
+                "speaking_proficiency": item.speaking_proficiency,
+                "listening_proficiency": item.listening_proficiency,
+                "reading_proficiency": item.reading_proficiency,
+                "writing_proficiency": item.writing_proficiency,
             }
             for item in languages
         ]
@@ -5999,19 +6115,25 @@ def languages(request, personal_account_id):
         )
 
     language_id = payload.get("language_id")
-    proficiency = payload.get("proficiency")
+    proficiency = payload.get("proficiency", "conversational")
+    proficiency_fields = (
+        "speaking_proficiency",
+        "listening_proficiency",
+        "reading_proficiency",
+        "writing_proficiency",
+    )
+    proficiency_values = {
+        field: payload.get(field, proficiency)
+        for field in proficiency_fields
+    }
+
+    valid_levels = dict(PersonalLanguage.Proficiency.choices)
+    if any(value not in valid_levels for value in proficiency_values.values()):
+        return JsonResponse({"detail": "Invalid proficiency."}, status=400)
 
     if not language_id:
         return JsonResponse(
             {"detail": "language_id is required."},
-            status=400,
-        )
-
-    if proficiency not in dict(
-        PersonalLanguage.Proficiency.choices
-    ):
-        return JsonResponse(
-            {"detail": "Invalid proficiency."},
             status=400,
         )
 
@@ -6026,21 +6148,30 @@ def languages(request, personal_account_id):
             status=404,
         )
 
-    if PersonalLanguage.objects.filter(
+    personal_language = PersonalLanguage.objects.filter(
         personal_account=personal_account,
         language=language,
-        is_active=True,
-    ).exists():
+    ).first()
+
+    if personal_language and personal_language.is_active:
         return JsonResponse(
             {"detail": "This language is already added."},
             status=409,
         )
 
-    personal_language = PersonalLanguage.objects.create(
-        personal_account=personal_account,
-        language=language,
-        proficiency=proficiency,
-    )
+    if personal_language:
+        personal_language.is_active = True
+        personal_language.proficiency = proficiency
+        for field, value in proficiency_values.items():
+            setattr(personal_language, field, value)
+        personal_language.save()
+    else:
+        personal_language = PersonalLanguage.objects.create(
+            personal_account=personal_account,
+            language=language,
+            proficiency=proficiency,
+            **proficiency_values,
+        )
 
     return JsonResponse(
         {
@@ -6049,6 +6180,10 @@ def languages(request, personal_account_id):
             "language_name": language.name,
             "language_code": language.code,
             "proficiency": personal_language.proficiency,
+            "speaking_proficiency": personal_language.speaking_proficiency,
+            "listening_proficiency": personal_language.listening_proficiency,
+            "reading_proficiency": personal_language.reading_proficiency,
+            "writing_proficiency": personal_language.writing_proficiency,
         },
         status=201,
     )
@@ -6084,6 +6219,10 @@ def language_detail(request, language_id):
                 "language_name": personal_language.language.name,
                 "language_code": personal_language.language.code,
                 "proficiency": personal_language.proficiency,
+                "speaking_proficiency": personal_language.speaking_proficiency,
+                "listening_proficiency": personal_language.listening_proficiency,
+                "reading_proficiency": personal_language.reading_proficiency,
+                "writing_proficiency": personal_language.writing_proficiency,
             },
             status=200,
         )
@@ -6132,16 +6271,28 @@ def language_detail(request, language_id):
             status=400,
         )
 
+    valid_levels = dict(PersonalLanguage.Proficiency.choices)
     proficiency = payload.get("proficiency")
 
     if proficiency is not None:
-        if proficiency not in dict(PersonalLanguage.Proficiency.choices):
-            return JsonResponse(
-                {"detail": "Invalid proficiency."},
-                status=400,
-            )
-
+        if proficiency not in valid_levels:
+            return JsonResponse({"detail": "Invalid proficiency."}, status=400)
         personal_language.proficiency = proficiency
+
+    proficiency_fields = (
+        "speaking_proficiency",
+        "listening_proficiency",
+        "reading_proficiency",
+        "writing_proficiency",
+    )
+    for field in proficiency_fields:
+        if field in payload:
+            value = payload[field]
+            if value not in valid_levels:
+                return JsonResponse(
+                    {"detail": f"Invalid {field}."}, status=400
+                )
+            setattr(personal_language, field, value)
 
     if "language_id" in payload:
         language_id = payload.get("language_id")
@@ -6186,6 +6337,10 @@ def language_detail(request, language_id):
             "language_name": personal_language.language.name,
             "language_code": personal_language.language.code,
             "proficiency": personal_language.proficiency,
+            "speaking_proficiency": personal_language.speaking_proficiency,
+            "listening_proficiency": personal_language.listening_proficiency,
+            "reading_proficiency": personal_language.reading_proficiency,
+            "writing_proficiency": personal_language.writing_proficiency,
         },
         status=200,
     )
@@ -7995,3 +8150,756 @@ def public_profile_by_username(request, username):
             "account_type": primary_account.account_type,
         }
     )
+
+
+# ================= PERSONAL FUTURE GOALS =================
+
+from .models import PersonalFutureGoal
+
+
+def serialize_personal_future_goal(goal):
+    return {
+        "id": goal.id,
+        "title": goal.title,
+        "description": goal.description,
+        "target_date": goal.target_date.isoformat() if goal.target_date else None,
+        "display_order": goal.display_order,
+        "created_at": goal.created_at.isoformat(),
+        "updated_at": goal.updated_at.isoformat(),
+    }
+
+
+def parse_future_goal_data(request):
+    try:
+        data = json.loads(request.body or "{}")
+        if not isinstance(data, dict):
+            raise ValueError
+        return data, None
+    except (ValueError, TypeError):
+        return None, JsonResponse(
+            {"detail": "Invalid JSON."},
+            status=400,
+        )
+
+
+def update_future_goal_fields(goal, data, creating=False):
+    if creating or "title" in data:
+        title = data.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Title is required.")
+        if len(title.strip()) > 255:
+            raise ValueError("Title is too long.")
+        goal.title = title.strip()
+
+    if "description" in data:
+        description = data["description"]
+        if not isinstance(description, str):
+            raise ValueError("Invalid description.")
+        goal.description = description
+
+    if "target_date" in data:
+        value = data["target_date"]
+        try:
+            goal.target_date = date.fromisoformat(value) if value else None
+        except (TypeError, ValueError):
+            raise ValueError("Invalid target date. Use YYYY-MM-DD.")
+
+    if "display_order" in data:
+        order = data["display_order"]
+        if isinstance(order, bool) or not isinstance(order, int) or order < 0:
+            raise ValueError("Invalid display order.")
+        goal.display_order = order
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def personal_future_goal_list_create(request, personal_account_id):
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+    if error is not None:
+        return error
+
+    if request.method == "GET":
+        goals = account.future_goals.all()
+        return JsonResponse({
+            "results": [
+                serialize_personal_future_goal(goal)
+                for goal in goals
+            ]
+        })
+
+    data, error = parse_future_goal_data(request)
+    if error is not None:
+        return error
+
+    goal = PersonalFutureGoal(personal_account=account)
+
+    try:
+        update_future_goal_fields(goal, data, creating=True)
+    except ValueError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    goal.save()
+
+    return JsonResponse(
+        serialize_personal_future_goal(goal),
+        status=201,
+    )
+
+
+@csrf_exempt
+@require_http_methods(["PATCH", "DELETE"])
+def personal_future_goal_update_delete(
+    request, personal_account_id, goal_id
+):
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+    if error is not None:
+        return error
+
+    goal = PersonalFutureGoal.objects.filter(
+        id=goal_id,
+        personal_account=account,
+    ).first()
+
+    if goal is None:
+        return JsonResponse(
+            {"detail": "Goal not found."},
+            status=404,
+        )
+
+    if request.method == "DELETE":
+        goal.delete()
+        return JsonResponse({"detail": "Goal deleted."})
+
+    data, error = parse_future_goal_data(request)
+    if error is not None:
+        return error
+
+    try:
+        update_future_goal_fields(goal, data)
+    except ValueError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    goal.save()
+
+    return JsonResponse(
+        serialize_personal_future_goal(goal)
+    )
+
+
+@require_http_methods(["GET"])
+def public_personal_future_goals_by_username(request, username):
+    try:
+        account = PersonalAccount.objects.get(
+            username=username,
+            is_active=True,
+        )
+    except PersonalAccount.DoesNotExist:
+        return JsonResponse(
+            {"detail": "Personal account not found."},
+            status=404,
+        )
+
+    goals = account.future_goals.all()
+
+    return JsonResponse({
+        "personal_account_id": account.id,
+        "results": [
+            serialize_personal_future_goal(goal)
+            for goal in goals
+        ],
+    })
+
+
+# Personal Account Skills API
+
+from .models import PersonalAccountSkill
+from django.db import IntegrityError
+from django.db.models.functions import Lower, Trim
+from django.utils.text import slugify
+from uuid import uuid4
+
+
+def serialize_personal_skill(item):
+    return {
+        "id": item.id,
+        "skill_id": item.skill_id,
+        "name": item.skill.name,
+        "slug": item.skill.slug,
+        "level": item.level,
+        "experience_years": item.experience_years,
+        "description": item.description,
+        "display_order": item.display_order,
+    }
+
+
+def parse_personal_skill_data(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except (ValueError, TypeError):
+        return None, JsonResponse(
+            {"detail": "Invalid JSON."},
+            status=400,
+        )
+
+    if not isinstance(data, dict):
+        return None, JsonResponse(
+            {"detail": "Invalid request data."},
+            status=400,
+        )
+
+    return data, None
+
+
+def update_personal_skill_fields(item, data):
+    if "level" in data:
+        levels = dict(PersonalAccountSkill.LEVEL_CHOICES)
+
+        if (
+            not isinstance(data["level"], str)
+            or data["level"] not in levels
+        ):
+            raise ValueError("Invalid skill level.")
+
+        item.level = data["level"]
+
+    if "experience_years" in data:
+        years = data["experience_years"]
+
+        if type(years) is not int or years < 0:
+            raise ValueError("Invalid experience years.")
+
+        item.experience_years = years
+
+    if "description" in data:
+        description = data["description"]
+
+        if not isinstance(description, str):
+            raise ValueError("Invalid description.")
+
+        item.description = description.strip()
+
+    if "display_order" in data:
+        order = data["display_order"]
+
+        if type(order) is not int or order < 0:
+            raise ValueError("Invalid display order.")
+
+        item.display_order = order
+
+
+def get_or_create_central_skill(name):
+    normalized = " ".join(name.split())
+
+    if not normalized or len(normalized) > 200:
+        raise ValueError("Invalid skill name.")
+
+    def find_existing():
+        return Skill.objects.annotate(
+            normalized_name=Lower(Trim("name"))
+        ).filter(
+            normalized_name=normalized.lower()
+        ).first()
+
+    existing = find_existing()
+
+    if existing:
+        return existing
+
+    base_slug = slugify(normalized)[:40] or "skill"
+
+    for _ in range(5):
+        slug = f"{base_slug}-{uuid4().hex[:8]}"
+
+        try:
+            with transaction.atomic():
+                return Skill.objects.create(
+                    name=normalized,
+                    slug=slug,
+                    is_active=True,
+                )
+        except IntegrityError:
+            existing = find_existing()
+
+            if existing:
+                return existing
+
+    raise ValueError("Unable to create skill. Please retry.")
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def personal_skill_list_create(
+    request, personal_account_id
+):
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+
+    if error is not None:
+        return error
+
+    if request.method == "GET":
+        items = account.personal_skills.select_related("skill")
+
+        return JsonResponse({
+            "results": [
+                serialize_personal_skill(item)
+                for item in items
+            ]
+        })
+
+    data, error = parse_personal_skill_data(request)
+
+    if error is not None:
+        return error
+
+    name = data.get("name")
+
+    if not isinstance(name, str):
+        return JsonResponse(
+            {"detail": "Skill name is required."},
+            status=400,
+        )
+
+    item = PersonalAccountSkill(personal_account=account)
+
+    try:
+        update_personal_skill_fields(item, data)
+
+        with transaction.atomic():
+            skill = get_or_create_central_skill(name)
+
+            if not skill.is_active:
+                raise ValueError("This skill is inactive.")
+
+            if account.personal_skills.filter(skill=skill).exists():
+                raise ValueError("This skill already exists in your profile.")
+
+            item.skill = skill
+            item.save()
+
+    except ValueError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    except IntegrityError:
+        return JsonResponse(
+            {"detail": "This skill already exists in your profile."},
+            status=400,
+        )
+
+    return JsonResponse(
+        serialize_personal_skill(item),
+        status=201,
+    )
+
+
+@csrf_exempt
+@require_http_methods(["PATCH", "DELETE"])
+def personal_skill_update_delete(
+    request, personal_account_id, skill_id
+):
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+
+    if error is not None:
+        return error
+
+    item = PersonalAccountSkill.objects.select_related("skill").filter(
+        id=skill_id,
+        personal_account=account,
+    ).first()
+
+    if item is None:
+        return JsonResponse(
+            {"detail": "Skill not found."},
+            status=404,
+        )
+
+    if request.method == "DELETE":
+        item.delete()
+        return JsonResponse({"detail": "Skill removed."})
+
+    data, error = parse_personal_skill_data(request)
+
+    if error is not None:
+        return error
+
+    try:
+        update_personal_skill_fields(item, data)
+    except ValueError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    item.save()
+
+    return JsonResponse(serialize_personal_skill(item))
+
+
+@require_http_methods(["GET"])
+def public_personal_skills_by_username(request, username):
+    try:
+        account = PersonalAccount.objects.get(
+            username=username,
+            is_active=True,
+        )
+    except PersonalAccount.DoesNotExist:
+        return JsonResponse(
+            {"detail": "Personal account not found."},
+            status=404,
+        )
+
+    items = account.personal_skills.select_related("skill")
+
+    return JsonResponse({
+        "personal_account_id": account.id,
+        "results": [
+            serialize_personal_skill(item)
+            for item in items
+        ],
+    })
+
+
+def serialize_free_time_activity(item):
+    return {
+        "id": item.id,
+        "activity_id": item.activity_id,
+        "name": item.activity.name,
+        "slug": item.activity.slug,
+        "frequency": item.frequency,
+        "description": item.description,
+        "display_order": item.display_order,
+    }
+
+
+def get_or_create_central_free_time_activity(name):
+    from django.db import IntegrityError
+    from django.db.models.functions import Lower, Trim
+    from django.utils.text import slugify
+    from uuid import uuid4
+
+    if not isinstance(name, str):
+        raise ValueError("Activity name is required.")
+
+    name = " ".join(name.split())
+
+    if not name or len(name) > 200:
+        raise ValueError("Invalid activity name.")
+
+    def find_existing():
+        return FreeTimeActivity.objects.annotate(
+            normalized_name=Lower(Trim("name"))
+        ).filter(
+            normalized_name=name.lower()
+        ).first()
+
+    existing = find_existing()
+
+    if existing:
+        return existing
+
+    base_slug = slugify(name)[:40] or "activity"
+
+    for _ in range(5):
+        slug = f"{base_slug}-{uuid4().hex[:8]}"
+
+        try:
+            with transaction.atomic():
+                return FreeTimeActivity.objects.create(
+                    name=name,
+                    slug=slug,
+                    is_active=True,
+                )
+        except IntegrityError:
+            existing = find_existing()
+
+            if existing:
+                return existing
+
+    raise ValueError("Unable to create activity. Please retry.")
+
+
+@require_http_methods(["GET"])
+def free_time_activity_search(request):
+    import re
+    from django.db.models import (
+        Case, IntegerField, Value, When
+    )
+
+    query = request.GET.get("q", "").strip()
+
+    if len(query) > 200:
+        return JsonResponse(
+            {"detail": "Search text is too long."},
+            status=400,
+        )
+
+    activities = FreeTimeActivity.objects.filter(
+        is_active=True
+    )
+
+    if query:
+        pattern = (
+            r"(^|[^a-zA-Z0-9])"
+            + re.escape(query)
+        )
+
+        activities = activities.filter(
+            name__icontains=query
+        ).annotate(
+            search_rank=Case(
+                When(
+                    name__iexact=query,
+                    then=Value(0),
+                ),
+                When(
+                    name__istartswith=query,
+                    then=Value(1),
+                ),
+                When(
+                    name__iregex=pattern,
+                    then=Value(2),
+                ),
+                default=Value(3),
+                output_field=IntegerField(),
+            )
+        ).order_by("search_rank", "name")
+    else:
+        activities = activities.order_by("name")
+
+    results = [
+        {
+            "id": activity.id,
+            "name": activity.name,
+            "slug": activity.slug,
+        }
+        for activity in activities[:10]
+    ]
+
+    return JsonResponse({
+        "count": len(results),
+        "results": results,
+    })
+
+
+def parse_free_time_activity_data(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except (ValueError, TypeError):
+        return None, JsonResponse(
+            {"detail": "Invalid JSON."},
+            status=400,
+        )
+
+    if not isinstance(data, dict):
+        return None, JsonResponse(
+            {"detail": "Invalid request data."},
+            status=400,
+        )
+
+    return data, None
+
+
+def update_free_time_activity_fields(item, data):
+
+    if "frequency" in data:
+        frequency = data["frequency"]
+
+        if (
+            not isinstance(frequency, str)
+            or (
+                frequency
+                and frequency not in dict(
+                    PersonalFreeTimeActivity.FREQUENCY_CHOICES
+                )
+            )
+        ):
+            raise ValueError("Invalid frequency.")
+
+        item.frequency = frequency
+
+    if "description" in data:
+        description = data["description"]
+
+        if not isinstance(description, str):
+            raise ValueError("Invalid description.")
+
+        item.description = description.strip()
+
+    if "display_order" in data:
+        order = data["display_order"]
+
+        if (
+            type(order) is not int
+            or not 0 <= order <= 2147483647
+        ):
+            raise ValueError("Invalid display order.")
+
+        item.display_order = order
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def personal_free_time_activity_list_create(
+    request, personal_account_id
+):
+    from django.db import IntegrityError
+
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+
+    if error is not None:
+        return error
+
+    if request.method == "GET":
+        items = account.free_time_activities.select_related(
+            "activity"
+        )
+
+        return JsonResponse({
+            "results": [
+                serialize_free_time_activity(item)
+                for item in items
+            ]
+        })
+
+    data, error = parse_free_time_activity_data(request)
+
+    if error is not None:
+        return error
+
+    name = data.get("name")
+
+    item = PersonalFreeTimeActivity(
+        personal_account=account
+    )
+
+    try:
+        update_free_time_activity_fields(item, data)
+
+        with transaction.atomic():
+            activity = get_or_create_central_free_time_activity(
+                name
+            )
+
+            if not activity.is_active:
+                raise ValueError(
+                    "This activity is inactive."
+                )
+
+            if account.free_time_activities.filter(
+                activity=activity
+            ).exists():
+                raise ValueError(
+                    "This activity already exists in your profile."
+                )
+
+            item.activity = activity
+            item.save()
+
+    except ValueError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=400,
+        )
+
+    except IntegrityError:
+        return JsonResponse(
+            {
+                "detail": (
+                    "This activity already exists in your profile."
+                )
+            },
+            status=400,
+        )
+
+    return JsonResponse(
+        serialize_free_time_activity(item),
+        status=201,
+    )
+
+
+@csrf_exempt
+@require_http_methods(["PATCH", "DELETE"])
+def personal_free_time_activity_update_delete(
+    request, personal_account_id, activity_id
+):
+
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+
+    if error is not None:
+        return error
+
+    item = PersonalFreeTimeActivity.objects.select_related(
+        "activity"
+    ).filter(
+        id=activity_id,
+        personal_account=account,
+    ).first()
+
+    if item is None:
+        return JsonResponse(
+            {"detail": "Activity not found."},
+            status=404,
+        )
+
+    if request.method == "DELETE":
+        item.delete()
+
+        return JsonResponse({
+            "detail": "Activity removed."
+        })
+
+    data, error = parse_free_time_activity_data(request)
+
+    if error is not None:
+        return error
+
+    try:
+        update_free_time_activity_fields(item, data)
+    except ValueError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=400,
+        )
+
+    item.save()
+
+    return JsonResponse(
+        serialize_free_time_activity(item)
+    )
+
+
+@require_http_methods(["GET"])
+def public_personal_free_time_activities_by_username(
+    request, username
+):
+
+    try:
+        account = PersonalAccount.objects.get(
+            username=username,
+            is_active=True,
+        )
+    except PersonalAccount.DoesNotExist:
+        return JsonResponse(
+            {"detail": "Personal account not found."},
+            status=404,
+        )
+
+    items = account.free_time_activities.select_related(
+        "activity"
+    )
+
+    return JsonResponse({
+        "personal_account_id": account.id,
+        "results": [
+            serialize_free_time_activity(item)
+            for item in items
+        ],
+    })

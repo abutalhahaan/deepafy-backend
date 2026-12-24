@@ -231,6 +231,30 @@ class PersonalLanguage(models.Model):
         default=Proficiency.CONVERSATIONAL,
     )
 
+    speaking_proficiency = models.CharField(
+        max_length=30,
+        choices=Proficiency.choices,
+        default=Proficiency.CONVERSATIONAL,
+    )
+
+    listening_proficiency = models.CharField(
+        max_length=30,
+        choices=Proficiency.choices,
+        default=Proficiency.CONVERSATIONAL,
+    )
+
+    reading_proficiency = models.CharField(
+        max_length=30,
+        choices=Proficiency.choices,
+        default=Proficiency.CONVERSATIONAL,
+    )
+
+    writing_proficiency = models.CharField(
+        max_length=30,
+        choices=Proficiency.choices,
+        default=Proficiency.CONVERSATIONAL,
+    )
+
     is_active = models.BooleanField(
         default=True,
     )
@@ -902,8 +926,151 @@ class Skill(models.Model):
         auto_now=True,
     )
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                models.functions.Lower(
+                    models.functions.Trim("name")
+                ),
+                name="unique_normalized_skill_name",
+            )
+        ]
+
     def __str__(self):
         return self.name
+
+
+
+
+
+class FreeTimeActivity(models.Model):
+
+    name = models.CharField(
+        max_length=200,
+        unique=True,
+    )
+
+    slug = models.SlugField(unique=True)
+
+    is_active = models.BooleanField(default=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                models.functions.Lower(
+                    models.functions.Trim("name")
+                ),
+                name="unique_normalized_free_time_activity",
+            )
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class PersonalFreeTimeActivity(models.Model):
+
+    FREQUENCY_CHOICES = [
+        ("daily", "Daily"),
+        ("frequently", "Frequently"),
+        ("occasionally", "Occasionally"),
+        ("rarely", "Rarely"),
+    ]
+
+    personal_account = models.ForeignKey(
+        PersonalAccount,
+        on_delete=models.CASCADE,
+        related_name="free_time_activities",
+    )
+
+    activity = models.ForeignKey(
+        FreeTimeActivity,
+        on_delete=models.PROTECT,
+        related_name="personal_accounts",
+    )
+
+    frequency = models.CharField(
+        max_length=20,
+        choices=FREQUENCY_CHOICES,
+        blank=True,
+        default="",
+    )
+
+    description = models.TextField(
+        blank=True,
+        default="",
+    )
+
+    display_order = models.PositiveIntegerField(default=0)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["display_order", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["personal_account", "activity"],
+                name="unique_personal_free_time_activity",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.personal_account_id} - {self.activity.name}"
+
+
+class PersonalAccountSkill(models.Model):
+
+    LEVEL_CHOICES = [
+        ("beginner", "Beginner"),
+        ("intermediate", "Intermediate"),
+        ("advanced", "Advanced"),
+        ("expert", "Expert"),
+    ]
+
+    personal_account = models.ForeignKey(
+        PersonalAccount,
+        on_delete=models.CASCADE,
+        related_name="personal_skills",
+    )
+
+    skill = models.ForeignKey(
+        Skill,
+        on_delete=models.PROTECT,
+        related_name="personal_accounts",
+    )
+
+    level = models.CharField(
+        max_length=20,
+        choices=LEVEL_CHOICES,
+        default="beginner",
+    )
+
+    experience_years = models.PositiveIntegerField(default=0)
+
+    description = models.TextField(blank=True, default="")
+
+    display_order = models.PositiveIntegerField(default=0)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["display_order", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["personal_account", "skill"],
+                name="unique_personal_account_skill",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.personal_account_id} - {self.skill.name}"
 
 
 class PersonalResponsibility(models.Model):
@@ -943,6 +1110,27 @@ class PersonalResponsibility(models.Model):
 
     def __str__(self):
         return self.title    
+
+
+
+class PersonalFutureGoal(models.Model):
+    personal_account = models.ForeignKey(
+        PersonalAccount,
+        on_delete=models.CASCADE,
+        related_name="future_goals",
+    )
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True, default="")
+    target_date = models.DateField(null=True, blank=True)
+    display_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["display_order", "id"]
+
+    def __str__(self):
+        return self.title
 
 
 class PasswordResetOTP(models.Model):

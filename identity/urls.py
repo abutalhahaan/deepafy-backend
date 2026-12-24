@@ -527,6 +527,13 @@ urlpatterns = [
         name="academic-background-delete",
     ),
 
+    # Global Language Catalog
+    path(
+        "language-catalog/",
+        views.language_catalog,
+        name="language-catalog",
+    ),
+
     # Languages
     path(
         "<int:personal_account_id>/languages/",
@@ -604,3 +611,71 @@ urlpatterns = [
     ),
 ]
 
+
+
+urlpatterns += [
+    path(
+        "personal-accounts/<int:personal_account_id>/skills/",
+        views.personal_skill_list_create,
+        name="personal-skill-list-create",
+    ),
+    path(
+        "personal-accounts/<int:personal_account_id>/skills/<int:skill_id>/",
+        views.personal_skill_update_delete,
+        name="personal-skill-update-delete",
+    ),
+    path(
+        "personal-accounts/username/<str:username>/skills/",
+        views.public_personal_skills_by_username,
+        name="public-personal-skills",
+    ),
+
+    path(
+        "personal-accounts/<int:personal_account_id>/future-goals/",
+        views.personal_future_goal_list_create,
+        name="personal-future-goal-list-create",
+    ),
+    path(
+        "personal-accounts/<int:personal_account_id>/future-goals/<int:goal_id>/",
+        views.personal_future_goal_update_delete,
+        name="personal-future-goal-update-delete",
+    ),
+]
+
+
+urlpatterns += [
+    path(
+        "personal-accounts/username/<str:username>/future-goals/",
+        views.public_personal_future_goals_by_username,
+        name="public-personal-future-goals",
+    ),
+]
+
+
+urlpatterns += [
+
+    path(
+        "free-time-activities/",
+        views.free_time_activity_search,
+        name="free-time-activity-search",
+    ),
+
+    path(
+        "personal-accounts/<int:personal_account_id>/free-time-activities/",
+        views.personal_free_time_activity_list_create,
+        name="personal-free-time-activity-list-create",
+    ),
+
+    path(
+        "personal-accounts/<int:personal_account_id>/free-time-activities/<int:activity_id>/",
+        views.personal_free_time_activity_update_delete,
+        name="personal-free-time-activity-update-delete",
+    ),
+
+    path(
+        "personal-accounts/username/<str:username>/free-time-activities/",
+        views.public_personal_free_time_activities_by_username,
+        name="public-personal-free-time-activities",
+    ),
+
+]

@@ -2445,15 +2445,10 @@ class SkillAPITests(TestCase):
 
         self.assertEqual(
             response.status_code,
-            201,
+            410,
         )
 
-        self.assertEqual(
-            response.json()["name"],
-            "Django",
-        )
-
-        self.assertTrue(
+        self.assertFalse(
             Skill.objects.filter(
                 name="Django"
             ).exists()
@@ -4289,4 +4284,416 @@ class PasswordResetEmailDeliveryTests(TestCase):
             recipient_list=["reset-primary@example.com"],
             subject="Deepafy Password Reset Verification Code",
             message=mocked_sender.call_args.kwargs["message"],
+        )
+
+
+class CentralSkillLibraryTests(TestCase):
+
+    def setUp(self):
+        self.identity = UserIdentity.objects.create(
+            email="central-skill-one@example.com"
+        )
+        self.account = PersonalAccount.objects.create(
+            identity=self.identity
+        )
+
+        self.identity2 = UserIdentity.objects.create(
+            email="central-skill-two@example.com"
+        )
+        self.account2 = PersonalAccount.objects.create(
+            identity=self.identity2
+        )
+
+        token = RefreshToken.for_user(self.identity)
+        token2 = RefreshToken.for_user(self.identity2)
+
+        self.auth = {
+            "HTTP_AUTHORIZATION": f"Bearer {token.access_token}"
+        }
+        self.auth2 = {
+            "HTTP_AUTHORIZATION": f"Bearer {token2.access_token}"
+        }
+
+        self.url = (
+            f"/api/identity/personal-accounts/{self.account.id}/skills/"
+        )
+        self.url2 = (
+            f"/api/identity/personal-accounts/{self.account2.id}/skills/"
+        )
+
+    def test_create_new_skill(self):
+        response = self.client.post(
+            self.url,
+            data={
+                "name": "Quality Control",
+                "level": "expert",
+                "experience_years": 8,
+                "description": "Garments inspection",
+            },
+            content_type="application/json",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["level"], "expert")
+        self.assertEqual(response.json()["experience_years"], 8)
+        self.assertEqual(
+            Skill.objects.filter(name="Quality Control").count(), 1
+        )
+
+    def test_reuse_skill_between_accounts(self):
+        first = self.client.post(
+            self.url,
+            data={"name": "Quality Control"},
+            content_type="application/json",
+            **self.auth,
+        )
+
+        second = self.client.post(
+            self.url2,
+            data={"name": "quality control"},
+            content_type="application/json",
+            **self.auth2,
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(
+            first.json()["skill_id"],
+            second.json()["skill_id"],
+        )
+        self.assertEqual(Skill.objects.count(), 1)
+
+    def test_duplicate_personal_skill_rejected(self):
+        for name in ["Quality Control", "quality control"]:
+            response = self.client.post(
+                self.url,
+                data={"name": name},
+                content_type="application/json",
+                **self.auth,
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.account.personal_skills.count(), 1)
+
+    def test_empty_skill_rejected(self):
+        response = self.client.post(
+            self.url,
+            data={"name": "   "},
+            content_type="application/json",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Skill.objects.count(), 0)
+
+    def test_update_personal_skill(self):
+        created = self.client.post(
+            self.url,
+            data={"name": "Quality Control"},
+            content_type="application/json",
+            **self.auth,
+        )
+
+        response = self.client.patch(
+            f"{self.url}{created.json()['id']}/",
+            data={
+                "level": "advanced",
+                "experience_years": 5,
+            },
+            content_type="application/json",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["level"], "advanced")
+        self.assertEqual(response.json()["experience_years"], 5)
+
+    def test_delete_keeps_central_skill(self):
+        created = self.client.post(
+            self.url,
+            data={"name": "Quality Control"},
+            content_type="application/json",
+            **self.auth,
+        )
+
+        response = self.client.delete(
+            f"{self.url}{created.json()['id']}/",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.account.personal_skills.count(), 0)
+        self.assertEqual(Skill.objects.count(), 1)
+
+    def test_autocomplete_search(self):
+        Skill.objects.create(name="Quality Control", slug="qc")
+        Skill.objects.create(name="Video Editing", slug="video")
+
+        response = self.client.get(
+            "/api/identity/skills/?q=quality"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+
+    def test_unauthorized_access(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 401)
+
+    def test_cannot_access_other_account(self):
+        response = self.client.get(self.url2, **self.auth)
+        self.assertEqual(response.status_code, 403)
+
+
+class FreeTimeActivityAPITests(TestCase):
+
+    def setUp(self):
+        from identity.models import (
+            FreeTimeActivity,
+            PersonalFreeTimeActivity,
+        )
+
+        self.Activity = FreeTimeActivity
+        self.PersonalActivity = PersonalFreeTimeActivity
+
+        self.identity = UserIdentity.objects.create(
+            email="free-time-one@example.com"
+        )
+
+        self.account = PersonalAccount.objects.create(
+            identity=self.identity
+        )
+
+        self.identity2 = UserIdentity.objects.create(
+            email="free-time-two@example.com"
+        )
+
+        self.account2 = PersonalAccount.objects.create(
+            identity=self.identity2
+        )
+
+        token = RefreshToken.for_user(self.identity)
+        token2 = RefreshToken.for_user(self.identity2)
+
+        self.auth = {
+            "HTTP_AUTHORIZATION": f"Bearer {token.access_token}"
+        }
+
+        self.auth2 = {
+            "HTTP_AUTHORIZATION": f"Bearer {token2.access_token}"
+        }
+
+        self.url = (
+            "/api/identity/personal-accounts/"
+            f"{self.account.id}/free-time-activities/"
+        )
+
+        self.url2 = (
+            "/api/identity/personal-accounts/"
+            f"{self.account2.id}/free-time-activities/"
+        )
+
+        self.search_url = (
+            "/api/identity/free-time-activities/"
+        )
+
+    def create_activity(
+        self,
+        name="Reading Books",
+        url=None,
+        auth=None,
+        **extra,
+    ):
+        return self.client.post(
+            url or self.url,
+            data={
+                "name": name,
+                **extra,
+            },
+            content_type="application/json",
+            **(self.auth if auth is None else auth),
+        )
+
+    def test_create_activity(self):
+        response = self.create_activity(
+            frequency="daily",
+            description="I enjoy reading.",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["name"], "Reading Books")
+        self.assertEqual(response.json()["frequency"], "daily")
+        self.assertEqual(self.Activity.objects.count(), 1)
+        self.assertEqual(self.PersonalActivity.objects.count(), 1)
+
+    def test_case_insensitive_reuse(self):
+        first = self.create_activity()
+
+        second = self.create_activity(
+            name="reading books",
+            url=self.url2,
+            auth=self.auth2,
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(
+            first.json()["activity_id"],
+            second.json()["activity_id"],
+        )
+        self.assertEqual(self.Activity.objects.count(), 1)
+        self.assertEqual(self.PersonalActivity.objects.count(), 2)
+
+    def test_duplicate_personal_activity(self):
+        self.create_activity()
+
+        response = self.create_activity(
+            name="reading books"
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.PersonalActivity.objects.count(), 1)
+
+    def test_activity_search(self):
+        self.Activity.objects.create(
+            name="Reading Books",
+            slug="reading-books",
+        )
+
+        self.Activity.objects.create(
+            name="Reading Newspapers",
+            slug="reading-newspapers",
+        )
+
+        self.Activity.objects.create(
+            name="Watching Movies",
+            slug="watching-movies",
+        )
+
+        response = self.client.get(
+            self.search_url,
+            {"q": "reading"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 2)
+
+        names = [
+            item["name"]
+            for item in response.json()["results"]
+        ]
+
+        self.assertEqual(
+            names,
+            ["Reading Books", "Reading Newspapers"],
+        )
+
+    def test_invalid_frequency(self):
+        response = self.create_activity(
+            frequency="always"
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.Activity.objects.count(), 0)
+        self.assertEqual(self.PersonalActivity.objects.count(), 0)
+
+    def test_update_description(self):
+        created = self.create_activity()
+
+        response = self.client.patch(
+            f"{self.url}{created.json()['id']}/",
+            data={
+                "frequency": "frequently",
+                "description": "Updated description",
+                "display_order": 3,
+            },
+            content_type="application/json",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["description"],
+            "Updated description",
+        )
+        self.assertEqual(
+            response.json()["frequency"],
+            "frequently",
+        )
+        self.assertEqual(
+            response.json()["display_order"],
+            3,
+        )
+
+    def test_delete_personal_activity(self):
+        created = self.create_activity()
+
+        response = self.client.delete(
+            f"{self.url}{created.json()['id']}/",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.PersonalActivity.objects.count(), 0)
+
+    def test_delete_keeps_central_library(self):
+        created = self.create_activity()
+
+        activity_id = created.json()["activity_id"]
+
+        self.client.delete(
+            f"{self.url}{created.json()['id']}/",
+            **self.auth,
+        )
+
+        self.assertTrue(
+            self.Activity.objects.filter(id=activity_id).exists()
+        )
+
+    def test_unauthorized_access(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_cross_account_permission(self):
+        created = self.create_activity()
+
+        response = self.client.patch(
+            f"{self.url}{created.json()['id']}/",
+            data={"frequency": "rarely"},
+            content_type="application/json",
+            **self.auth2,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+        response = self.client.delete(
+            f"{self.url}{created.json()['id']}/",
+            **self.auth2,
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_public_profile_activity_list(self):
+        self.account.username = "free-time-public-test"
+        self.account.is_active = True
+        self.account.save()
+
+        self.create_activity()
+
+        response = self.client.get(
+            "/api/identity/personal-accounts/"
+            "username/free-time-public-test/"
+            "free-time-activities/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            len(response.json()["results"]),
+            1,
+        )
+        self.assertEqual(
+            response.json()["results"][0]["name"],
+            "Reading Books",
         )
