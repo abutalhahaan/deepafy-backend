@@ -31,6 +31,16 @@ urlpatterns = [
         name="activity-feed",
     ),
     path(
+        "saved/",
+        views.saved_activity_list,
+        name="saved-activity-list",
+    ),
+    path(
+        "my/",
+        views.my_activity_list,
+        name="my-activity-list",
+    ),
+    path(
         "create/",
         views.activity_create,
         name="activity-create",
@@ -59,6 +69,11 @@ urlpatterns = [
         "<int:activity_id>/comments/",
         views.activity_comments,
         name="activity-comments",
+    ),
+    path(
+        "<int:activity_id>/save/",
+        views.activity_save,
+        name="activity-save",
     ),
     path(
         "<int:activity_id>/like/",

@@ -16,7 +16,7 @@ from identity.permissions import (
     require_authentication,
 )
 
-from .models import Activity, ActivityAppearance, ActivityComment, ActivityDefaultAppearance, ActivityLike
+from .models import Activity, ActivityAppearance, ActivityComment, ActivityDefaultAppearance, ActivityLike, ActivitySave
 from core.services.html_sanitizer import sanitize_html
 from core.services.image_processor import process_image
 from core.services.feature_access import get_feature_access
@@ -288,6 +288,103 @@ def activity_feed(request):
         .order_by("-created_at")[:20]
     )
 
+    return _serialize_activity_feed(activities, actor_filter)
+
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+@require_authentication
+def my_activity_list(request):
+    try:
+        resolved = resolve_active_activity_account(request)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+
+    filter_type = request.GET.get("filter", "").strip().lower()
+    actor_filter = get_activity_actor_filter(resolved)
+
+    if filter_type == "likes":
+        activity_ids = list(
+            ActivityLike.objects.filter(**actor_filter)
+            .order_by("-created_at", "-pk")
+            .values_list("activity_id", flat=True)[:100]
+        )
+    elif filter_type == "comments":
+        activity_ids = list(
+            ActivityComment.objects.filter(**actor_filter)
+            .order_by("-created_at", "-pk")
+            .values_list("activity_id", flat=True)[:100]
+        )
+    elif filter_type == "shares":
+        activity_ids = list(
+            Activity.objects.filter(
+                **get_activity_publisher_filter(resolved),
+                shared_from__isnull=False,
+                is_published=True,
+            )
+            .order_by("-created_at", "-pk")
+            .values_list("pk", flat=True)[:100]
+        )
+    else:
+        return JsonResponse(
+            {"detail": "Invalid activity filter."},
+            status=400,
+        )
+
+    activity_ids = list(dict.fromkeys(activity_ids))
+    if not activity_ids:
+        return JsonResponse({"results": [], "has_more": False})
+
+    activities = Activity.objects.filter(
+        pk__in=activity_ids,
+        is_published=True,
+    ).exclude(
+        shared_from__isnull=False,
+        shared_from__is_published=False,
+    ).select_related(
+        "personal_account__identity",
+        "institution__identity",
+        "publisher_content_type",
+        "created_by",
+        "shared_from__publisher_content_type",
+        "shared_from__created_by",
+        "shared_from__personal_account__identity",
+        "shared_from__institution__identity",
+    ).order_by(
+        models.Case(
+            *[
+                models.When(pk=pk, then=position)
+                for position, pk in enumerate(activity_ids)
+            ],
+            output_field=models.IntegerField(),
+        )
+    )
+
+    response = _serialize_activity_feed(activities, actor_filter)
+    data = json.loads(response.content)
+    data["has_more"] = False
+    return JsonResponse(data)
+
+
+def _serialize_activity_feed(activities, actor_filter):
+    activities = list(activities)
+    saved_ids = set()
+
+    if actor_filter and activities:
+        saved_ids = set(
+            ActivitySave.objects.filter(
+                **actor_filter,
+                target_content_type=ContentType.objects.get_for_model(
+                    Activity,
+                    for_concrete_model=False,
+                ),
+                target_object_id__in=[
+                    str(activity.pk) for activity in activities
+                ],
+            ).values_list("target_object_id", flat=True)
+        )
+
     results = []
 
     for activity in activities:
@@ -349,6 +446,7 @@ def activity_feed(request):
             "activity_type": activity.activity_type,
             "content": activity.content,
             "liked": liked,
+            "saved": str(activity.pk) in saved_ids,
             "like_count": ActivityLike.objects.filter(
                 activity=activity
             ).count(),
@@ -1137,3 +1235,143 @@ def institution_activity_feed(request, username):
         })
 
     return JsonResponse({"results": results})
+
+
+
+from .models import ActivitySave
+
+
+@csrf_exempt
+@require_http_methods(["GET", "PUT", "DELETE"])
+@require_authentication
+def activity_save(request, activity_id):
+    try:
+        activity = Activity.objects.get(
+            id=activity_id,
+            is_published=True,
+        )
+    except Activity.DoesNotExist:
+        return JsonResponse(
+            {"detail": "Activity not found."},
+            status=404,
+        )
+
+    try:
+        resolved = resolve_active_activity_account(request)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+
+    target_type = ContentType.objects.get_for_model(
+        Activity,
+        for_concrete_model=False,
+    )
+
+    filters = {
+        "actor_content_type": resolved["content_type"],
+        "actor_object_id": resolved["object_id"],
+        "target_content_type": target_type,
+        "target_object_id": str(activity.pk),
+    }
+
+    if request.method == "PUT":
+        ActivitySave.objects.get_or_create(
+            **filters,
+            defaults={
+                "created_by": resolved["identity"],
+            },
+        )
+        saved = True
+
+    elif request.method == "DELETE":
+        ActivitySave.objects.filter(**filters).delete()
+        saved = False
+
+    else:
+        saved = ActivitySave.objects.filter(**filters).exists()
+
+    return JsonResponse({
+        "activity_id": activity.id,
+        "saved": saved,
+    })
+
+
+
+@csrf_exempt
+@require_http_methods(["GET"])
+@require_authentication
+def saved_activity_list(request):
+    try:
+        resolved = resolve_active_activity_account(request)
+    except ActivityAccountError as exc:
+        return JsonResponse({"detail": str(exc)}, status=403)
+
+    target_type = ContentType.objects.get_for_model(
+        Activity,
+        for_concrete_model=False,
+    )
+
+    try:
+        page = max(1, int(request.GET.get("page", 1)))
+    except ValueError:
+        return JsonResponse({"detail": "Invalid page."}, status=400)
+
+    page_size = 100
+
+    saved_records = ActivitySave.objects.filter(
+        actor_content_type=resolved["content_type"],
+        actor_object_id=resolved["object_id"],
+        target_content_type=target_type,
+    ).order_by("-created_at", "-pk")
+
+    saved_ids = list(
+        saved_records.values_list("target_object_id", flat=True)[
+            (page - 1) * page_size : page * page_size + 1
+        ]
+    )
+
+    has_more = len(saved_ids) > page_size
+    saved_ids = saved_ids[:page_size]
+
+    valid_ids = [
+        int(value) for value in saved_ids
+        if value.isascii()
+        and value.isdigit()
+        and len(value) <= 19
+        and int(value) <= 9223372036854775807
+    ]
+
+    activities = Activity.objects.filter(
+        pk__in=valid_ids,
+        is_published=True,
+    ).exclude(
+        shared_from__isnull=False,
+        shared_from__is_published=False,
+    ).select_related(
+        "personal_account__identity",
+        "institution__identity",
+        "publisher_content_type",
+        "created_by",
+        "shared_from__publisher_content_type",
+        "shared_from__created_by",
+        "shared_from__personal_account__identity",
+        "shared_from__institution__identity",
+    ).order_by(
+        models.Case(
+            *[
+                models.When(pk=pk, then=position)
+                for position, pk in enumerate(valid_ids)
+            ],
+            output_field=models.IntegerField(),
+        )
+    )
+
+    response = _serialize_activity_feed(
+        activities,
+        get_activity_actor_filter(resolved),
+    )
+
+    data = json.loads(response.content)
+    data["page"] = page
+    data["has_more"] = has_more
+
+    return JsonResponse(data)

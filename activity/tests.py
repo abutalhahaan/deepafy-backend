@@ -719,6 +719,91 @@ class ActivityCentralEngineAPITests(TestCase):
         self.assertIn(professional_post["id"], result_ids)
         self.assertNotIn(personal_post["id"], result_ids)
 
+    def test_central_save_account_isolation(self):
+        personal = AccountType.Type.PERSONAL
+        institution = AccountType.Type.INSTITUTION
+        professional = AccountType.Type.PROFESSIONAL
+
+        response = self.client.post(
+            reverse("activity-create"),
+            data={"activity_type": "status", "content": "Save test"},
+            content_type="application/json",
+            **self.auth_headers(personal),
+        )
+        self.assertEqual(response.status_code, 201)
+        activity_id = response.json()["id"]
+
+        url = reverse(
+            "activity-save",
+            kwargs={"activity_id": activity_id},
+        )
+
+        for account_type in (personal, institution, professional):
+            headers = self.auth_headers(account_type)
+
+            response = self.client.get(url, **headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json()["saved"])
+
+            response = self.client.put(url, **headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["saved"])
+
+            response = self.client.put(url, **headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["saved"])
+
+            response = self.client.get(
+                reverse("saved-activity-list"),
+                **headers,
+            )
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+
+            self.assertEqual(data["page"], 1)
+            self.assertFalse(data["has_more"])
+            self.assertEqual(len(data["results"]), 1)
+            self.assertEqual(
+                data["results"][0]["id"],
+                activity_id,
+            )
+            self.assertTrue(data["results"][0]["saved"])
+
+        self.client.delete(
+            url,
+            **self.auth_headers(personal),
+        )
+
+        self.assertFalse(
+            self.client.get(
+                url,
+                **self.auth_headers(personal),
+            ).json()["saved"]
+        )
+
+        for account_type in (institution, professional):
+            self.assertTrue(
+                self.client.get(
+                    url,
+                    **self.auth_headers(account_type),
+                ).json()["saved"]
+            )
+
+    def test_central_save_requires_authentication(self):
+        response = self.client.get(
+            reverse("saved-activity-list"),
+        )
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_central_saved_list_rejects_invalid_page(self):
+        response = self.client.get(
+            reverse("saved-activity-list"),
+            {"page": "invalid"},
+            **self.auth_headers(AccountType.Type.PERSONAL),
+        )
+        self.assertEqual(response.status_code, 400)
+
+
 
 class WorkspaceAppearanceIsolationTests(TestCase):
     def setUp(self):

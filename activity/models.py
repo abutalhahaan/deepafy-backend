@@ -283,3 +283,61 @@ class ActivityDefaultAppearance(models.Model):
 
     def __str__(self):
         return "Activity Default Appearance"
+
+
+class ActivitySave(models.Model):
+    actor_content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.PROTECT,
+        related_name="central_save_actors",
+    )
+    actor_object_id = models.CharField(max_length=64)
+    actor = GenericForeignKey(
+        "actor_content_type",
+        "actor_object_id",
+    )
+
+    target_content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.PROTECT,
+        related_name="central_save_targets",
+    )
+    target_object_id = models.CharField(max_length=64)
+    target = GenericForeignKey(
+        "target_content_type",
+        "target_object_id",
+    )
+
+    created_by = models.ForeignKey(
+        UserIdentity,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_central_saves",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "actor_content_type",
+                    "actor_object_id",
+                    "target_content_type",
+                    "target_object_id",
+                ],
+                name="unique_central_account_save",
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=[
+                    "actor_content_type",
+                    "actor_object_id",
+                    "-created_at",
+                ],
+                name="central_save_account_idx",
+            )
+        ]
