@@ -2,6 +2,12 @@ from django.urls import path
 from . import views
 
 urlpatterns = [
+    path(
+        "profiles/<str:account_type>/<int:profile_id>/",
+        views.profile_gallery,
+        name="gallery-profile",
+    ),
+
     path("", views.my_gallery, name="gallery-mine"),
 
     path(

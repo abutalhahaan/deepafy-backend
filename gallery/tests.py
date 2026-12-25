@@ -818,3 +818,207 @@ class GalleryAPITests(TestCase):
                     self.assertFalse(
                         storage.exists(file_name)
                     )
+
+
+class GalleryProfileMappingTests(TestCase):
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        from identity.models import PersonalAccount
+        from institution.models import (
+            InstitutionProfile,
+            InstitutionType,
+            InstitutionTypeGroup,
+        )
+
+        self.personal_identity = UserIdentity.objects.create(
+            username="gallery_mapping_personal",
+            email="gallery_mapping_personal@example.com",
+        )
+
+        self.institution_identity = UserIdentity.objects.create(
+            username="gallery_mapping_institution",
+            email="gallery_mapping_institution@example.com",
+        )
+
+        self.personal, _ = AccountType.objects.get_or_create(
+            identity=self.personal_identity,
+            account_type=AccountType.Type.PERSONAL,
+            defaults={"is_primary": True},
+        )
+
+        self.institution, _ = AccountType.objects.get_or_create(
+            identity=self.institution_identity,
+            account_type=AccountType.Type.INSTITUTION,
+            defaults={"is_primary": True},
+        )
+
+        self.personal_profile, _ = (
+            PersonalAccount.objects.get_or_create(
+                identity=self.personal_identity,
+            )
+        )
+
+        country_model = (
+            InstitutionProfile._meta
+            .get_field("country")
+            .remote_field.model
+        )
+
+        region_model = (
+            country_model._meta
+            .get_field("region")
+            .remote_field.model
+        )
+
+        region = region_model.objects.create(
+            name="Gallery Test Region"
+        )
+
+        country = country_model.objects.create(
+            region=region,
+            name="Gallery Test Country",
+            code="GLT",
+        )
+
+        group = InstitutionTypeGroup.objects.create(
+            name="Gallery Test Group"
+        )
+
+        institution_type = InstitutionType.objects.create(
+            group=group,
+            name="Gallery Test Institution Type",
+        )
+
+        self.institution_profile, _ = (
+            InstitutionProfile.objects.get_or_create(
+                identity=self.institution_identity,
+                defaults={
+                    "institution_name": "Gallery Test Institution",
+                    "institution_type": institution_type,
+                    "country": country,
+                },
+            )
+        )
+
+        self.auth = {
+            "HTTP_AUTHORIZATION": (
+                f"Bearer {AccessToken.for_user(self.personal_identity)}"
+            )
+        }
+
+    def profile_url(self, account_type, profile_id):
+        return (
+            f"/api/gallery/profiles/"
+            f"{account_type}/{profile_id}/"
+        )
+
+    def test_personal_profile_mapping(self):
+        response = self.client.get(
+            self.profile_url(
+                "personal",
+                self.personal_profile.id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_institution_profile_mapping(self):
+        response = self.client.get(
+            self.profile_url(
+                "institution",
+                self.institution_profile.id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_invalid_profile_rejected(self):
+        response = self.client.get(
+            self.profile_url("personal", 999999),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_unsupported_account_type_rejected(self):
+        response = self.client.get(
+            self.profile_url(
+                "company",
+                self.personal_profile.id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_inactive_account_rejected(self):
+        self.institution.is_active = False
+        self.institution.save()
+
+        response = self.client.get(
+            self.profile_url(
+                "institution",
+                self.institution_profile.id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_inactive_institution_profile_rejected(self):
+        self.institution_profile.is_active = False
+        self.institution_profile.save()
+
+        response = self.client.get(
+            self.profile_url(
+                "institution",
+                self.institution_profile.id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_other_profile_private_album_hidden(self):
+        GalleryAlbum.objects.create(
+            owner=self.institution,
+            name="Public Mapping Album",
+            privacy=GalleryPrivacy.PUBLIC,
+        )
+
+        GalleryAlbum.objects.create(
+            owner=self.institution,
+            name="Private Mapping Album",
+            privacy=GalleryPrivacy.PRIVATE,
+        )
+
+        response = self.client.get(
+            self.profile_url(
+                "institution",
+                self.institution_profile.id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        names = [
+            album["name"]
+            for album in response.json()["albums"]
+        ]
+
+        self.assertIn("Public Mapping Album", names)
+        self.assertNotIn("Private Mapping Album", names)
+
+    def test_anonymous_profile_gallery_rejected(self):
+        response = self.client.get(
+            self.profile_url(
+                "personal",
+                self.personal_profile.id,
+            ),
+        )
+
+        self.assertEqual(response.status_code, 401)

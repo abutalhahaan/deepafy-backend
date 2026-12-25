@@ -5,7 +5,8 @@ from django.core.exceptions import ValidationError, PermissionDenied
 from django.http import FileResponse, Http404, JsonResponse, HttpResponse
 from django.views.decorators.http import require_http_methods
 
-from identity.models import AccountType
+from identity.models import AccountType, PersonalAccount
+from institution.models import InstitutionProfile
 from identity.permissions import require_authentication
 from identity.workspace_context import resolve_active_workspace
 
@@ -71,6 +72,54 @@ def serialize_gallery(data):
         "albums": [serialize_album(a) for a in data["albums"]],
         "photos": [serialize_photo(p) for p in data["media"]],
     }
+
+
+def target_profile_account(account_type, profile_id):
+    profile_models = {
+        "personal": PersonalAccount,
+        "institution": InstitutionProfile,
+    }
+
+    model = profile_models.get(account_type)
+
+    if model is None:
+        raise Http404
+
+    profiles = model.objects.filter(id=profile_id)
+
+    if account_type == "institution":
+        profiles = profiles.filter(is_active=True)
+
+    profile = profiles.first()
+
+    if profile is None:
+        raise Http404
+
+    return AccountType.objects.filter(
+        identity=profile.identity,
+        account_type=account_type,
+        is_active=True,
+        identity__is_active=True,
+    ).first()
+
+
+@require_authentication
+@require_http_methods(["GET"])
+@api_errors
+def profile_gallery(request, account_type, profile_id):
+    viewer, error = resolve_active_workspace(request)
+
+    if error:
+        return error
+
+    owner = target_profile_account(account_type, profile_id)
+
+    if owner is None:
+        raise Http404
+
+    return JsonResponse(
+        serialize_gallery(get_gallery(owner, viewer))
+    )
 
 
 def target_account(account_type, account_id):
