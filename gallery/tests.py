@@ -685,3 +685,136 @@ class GalleryAPITests(TestCase):
             **self.institution_auth,
         )
         self.assertEqual(response.status_code, 404)
+
+    def test_owner_can_delete_album(self):
+        response = self.client.delete(
+            f"/api/gallery/albums/{self.public_album.id}/delete/",
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(
+            GalleryAlbum.objects.filter(
+                id=self.public_album.id
+            ).exists()
+        )
+
+    def test_other_account_cannot_delete_album(self):
+        response = self.client.delete(
+            f"/api/gallery/albums/{self.public_album.id}/delete/",
+            **self.institution_auth,
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(
+            GalleryAlbum.objects.filter(
+                id=self.public_album.id
+            ).exists()
+        )
+
+    def test_delete_photo_removes_protected_file(self):
+        with TemporaryDirectory() as tmp:
+            storage = FileSystemStorage(location=tmp)
+            field = GalleryMedia._meta.get_field("file")
+
+            with patch.object(field, "storage", storage):
+                response = self.client.post(
+                    "/api/gallery/photos/",
+                    data={"file": self.make_image()},
+                    **self.auth,
+                )
+
+                self.assertEqual(response.status_code, 201)
+
+                photo = GalleryMedia.objects.get(
+                    id=response.json()["id"]
+                )
+                photo_id = photo.id
+                file_name = photo.file.name
+
+                self.assertTrue(storage.exists(file_name))
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.client.delete(
+                        f"/api/gallery/photos/{photo_id}/delete/",
+                        **self.auth,
+                    )
+
+                self.assertEqual(response.status_code, 204)
+                self.assertFalse(storage.exists(file_name))
+                self.assertFalse(
+                    GalleryMedia.objects.filter(
+                        id=photo_id
+                    ).exists()
+                )
+
+    def test_other_account_cannot_delete_photo(self):
+        with TemporaryDirectory() as tmp:
+            storage = FileSystemStorage(location=tmp)
+            field = GalleryMedia._meta.get_field("file")
+
+            with patch.object(field, "storage", storage):
+                response = self.client.post(
+                    "/api/gallery/photos/",
+                    data={"file": self.make_image()},
+                    **self.auth,
+                )
+
+                self.assertEqual(response.status_code, 201)
+                photo_id = response.json()["id"]
+
+                response = self.client.delete(
+                    f"/api/gallery/photos/{photo_id}/delete/",
+                    **self.institution_auth,
+                )
+
+                self.assertEqual(response.status_code, 404)
+                self.assertTrue(
+                    GalleryMedia.objects.filter(
+                        id=photo_id
+                    ).exists()
+                )
+
+    def test_delete_album_removes_photos_and_files(self):
+        with TemporaryDirectory() as tmp:
+            storage = FileSystemStorage(location=tmp)
+            field = GalleryMedia._meta.get_field("file")
+
+            with patch.object(field, "storage", storage):
+                file_names = []
+
+                for i in range(2):
+                    response = self.client.post(
+                        "/api/gallery/photos/",
+                        data={
+                            "file": self.make_image(),
+                            "album_id": self.public_album.id,
+                        },
+                        **self.auth,
+                    )
+
+                    self.assertEqual(response.status_code, 201)
+
+                    photo = GalleryMedia.objects.get(
+                        id=response.json()["id"]
+                    )
+                    file_names.append(photo.file.name)
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.client.delete(
+                        f"/api/gallery/albums/{self.public_album.id}/delete/",
+                        **self.auth,
+                    )
+
+                self.assertEqual(response.status_code, 204)
+
+                self.assertFalse(
+                    GalleryMedia.objects.filter(
+                        album_id=self.public_album.id
+                    ).exists()
+                )
+
+                for file_name in file_names:
+                    self.assertFalse(
+                        storage.exists(file_name)
+                    )

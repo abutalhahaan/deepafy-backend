@@ -55,3 +55,18 @@ urlpatterns += [
         name="account_album_photos",
     ),
 ]
+
+
+
+urlpatterns += [
+    path(
+        "albums/<int:album_id>/delete/",
+        views.album_delete,
+        name="gallery-album-delete",
+    ),
+    path(
+        "photos/<int:photo_id>/delete/",
+        views.photo_delete,
+        name="gallery-photo-delete",
+    ),
+]

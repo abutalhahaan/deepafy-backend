@@ -1,4 +1,5 @@
 from django.core.exceptions import PermissionDenied
+from django.db import transaction
 
 from core.services.image_processor import process_image
 
@@ -166,3 +167,51 @@ def update_photo(
     photo.save()
 
     return photo
+
+
+
+def delete_gallery_files(files):
+    for storage, name in files:
+        if name:
+            storage.delete(name)
+
+
+@transaction.atomic
+def delete_photo(owner, photo_id):
+    photo = GalleryMedia.objects.select_for_update().get(
+        id=photo_id,
+        owner=owner,
+    )
+
+    files = [
+        (photo.file.storage, photo.file.name)
+    ]
+
+    photo.delete()
+
+    transaction.on_commit(
+        lambda: delete_gallery_files(files)
+    )
+
+
+@transaction.atomic
+def delete_album(owner, album_id):
+    album = GalleryAlbum.objects.select_for_update().get(
+        id=album_id,
+        owner=owner,
+    )
+
+    photos = GalleryMedia.objects.select_for_update().filter(
+        album=album
+    )
+
+    files = [
+        (photo.file.storage, photo.file.name)
+        for photo in photos
+    ]
+
+    album.delete()
+
+    transaction.on_commit(
+        lambda: delete_gallery_files(files)
+    )

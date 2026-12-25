@@ -2,7 +2,7 @@ import json
 from functools import wraps
 
 from django.core.exceptions import ValidationError, PermissionDenied
-from django.http import FileResponse, Http404, JsonResponse
+from django.http import FileResponse, Http404, JsonResponse, HttpResponse
 from django.views.decorators.http import require_http_methods
 
 from identity.models import AccountType
@@ -12,6 +12,8 @@ from identity.workspace_context import resolve_active_workspace
 from .models import GalleryAlbum, GalleryMedia
 from .services import (
     create_album,
+    delete_album,
+    delete_photo,
     update_album,
     get_gallery,
     get_album_photos,
@@ -232,3 +234,30 @@ def photo_file(request, photo_id):
     response["Cache-Control"] = "private, no-store"
     response["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+
+@require_authentication
+@require_http_methods(["DELETE"])
+@api_errors
+def album_delete(request, album_id):
+    owner, error = resolve_active_workspace(request)
+    if error:
+        return error
+
+    delete_album(owner, album_id)
+
+    return HttpResponse(status=204)
+
+
+@require_authentication
+@require_http_methods(["DELETE"])
+@api_errors
+def photo_delete(request, photo_id):
+    owner, error = resolve_active_workspace(request)
+    if error:
+        return error
+
+    delete_photo(owner, photo_id)
+
+    return HttpResponse(status=204)
