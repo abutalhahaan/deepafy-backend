@@ -1,0 +1,57 @@
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path("", views.my_gallery, name="gallery-mine"),
+
+    path(
+        "accounts/<str:account_type>/<int:account_id>/",
+        views.account_gallery,
+        name="gallery-account",
+    ),
+
+    path(
+        "albums/",
+        views.album_create,
+        name="gallery-album-create",
+    ),
+
+    path(
+        "albums/<int:album_id>/",
+        views.album_update,
+        name="gallery-album-update",
+    ),
+
+    path(
+        "albums/<int:album_id>/photos/",
+        views.album_photos,
+        name="gallery-album-photos",
+    ),
+
+    path(
+        "photos/",
+        views.photo_upload,
+        name="gallery-photo-upload",
+    ),
+
+    path(
+        "photos/<int:photo_id>/",
+        views.photo_update,
+        name="gallery-photo-update",
+    ),
+
+    path(
+        "photos/<int:photo_id>/file/",
+        views.photo_file,
+        name="gallery-photo-file",
+    ),
+]
+
+
+urlpatterns += [
+    path(
+        "accounts/<str:account_type>/<int:account_id>/albums/<int:album_id>/photos/",
+        views.album_photos,
+        name="account_album_photos",
+    ),
+]

@@ -1,3 +1,4 @@
+import json
 from gallery.services import upload_photo, update_photo
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.storage import FileSystemStorage
@@ -424,3 +425,263 @@ class GalleryModelTests(TestCase):
             photo.caption,
             "Unauthorized",
         )
+
+
+class GalleryAPITests(TestCase):
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        self.personal_identity = UserIdentity.objects.create(
+            username="gallery_api_personal",
+            email="gallery_api_personal@example.com",
+        )
+
+        self.institution_identity = UserIdentity.objects.create(
+            username="gallery_api_institution",
+            email="gallery_api_institution@example.com",
+        )
+
+        self.personal = AccountType.objects.create(
+            identity=self.personal_identity,
+            account_type=AccountType.Type.PERSONAL,
+            is_primary=True,
+        )
+
+        self.institution = AccountType.objects.create(
+            identity=self.institution_identity,
+            account_type=AccountType.Type.INSTITUTION,
+            is_primary=True,
+        )
+
+        self.auth = {
+            "HTTP_AUTHORIZATION": (
+                f"Bearer {AccessToken.for_user(self.personal_identity)}"
+            )
+        }
+
+        self.institution_auth = {
+            "HTTP_AUTHORIZATION": (
+                f"Bearer {AccessToken.for_user(self.institution_identity)}"
+            )
+        }
+
+        self.public_album = GalleryAlbum.objects.create(
+            owner=self.personal,
+            name="Public Album",
+            privacy=GalleryPrivacy.PUBLIC,
+        )
+
+        self.private_album = GalleryAlbum.objects.create(
+            owner=self.personal,
+            name="Private Album",
+            privacy=GalleryPrivacy.PRIVATE,
+        )
+
+    def make_image(self):
+        buffer = BytesIO()
+        Image.new("RGB", (1200, 800), "blue").save(
+            buffer, format="JPEG"
+        )
+        return SimpleUploadedFile(
+            "test.jpg",
+            buffer.getvalue(),
+            content_type="image/jpeg",
+        )
+
+    def account_url(self):
+        return (
+            f"/api/gallery/accounts/"
+            f"{self.personal.account_type}/{self.personal.id}/"
+        )
+
+    def album_url(self, album):
+        return f"{self.account_url()}albums/{album.id}/photos/"
+
+    def test_anonymous_gallery_rejected(self):
+        response = self.client.get("/api/gallery/")
+        self.assertEqual(response.status_code, 401)
+
+    def test_authenticated_gallery(self):
+        response = self.client.get(
+            "/api/gallery/",
+            **self.auth,
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_create_album(self):
+        response = self.client.post(
+            "/api/gallery/albums/",
+            data=json.dumps({
+                "name": "New Album",
+                "privacy": "private",
+            }),
+            content_type="application/json",
+            **self.auth,
+        )
+        self.assertEqual(response.status_code, 201)
+
+        self.assertTrue(
+            GalleryAlbum.objects.filter(
+                owner=self.personal,
+                name="New Album",
+                privacy="private",
+            ).exists()
+        )
+
+    def test_invalid_json_object(self):
+        response = self.client.post(
+            "/api/gallery/albums/",
+            data="[]",
+            content_type="application/json",
+            **self.auth,
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_invalid_image_rejected(self):
+        response = self.client.post(
+            "/api/gallery/photos/",
+            data={
+                "file": SimpleUploadedFile(
+                    "invalid.jpg",
+                    b"invalid image",
+                    content_type="image/jpeg",
+                )
+            },
+            **self.auth,
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_public_gallery_hides_private_album(self):
+        response = self.client.get(
+            self.account_url(),
+            **self.institution_auth,
+        )
+        self.assertEqual(response.status_code, 200)
+
+        ids = {
+            album["id"]
+            for album in response.json()["albums"]
+        }
+
+        self.assertIn(self.public_album.id, ids)
+        self.assertNotIn(self.private_album.id, ids)
+
+    def test_other_account_can_view_public_album(self):
+        response = self.client.get(
+            self.album_url(self.public_album),
+            **self.institution_auth,
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_other_account_cannot_view_private_album(self):
+        response = self.client.get(
+            self.album_url(self.private_album),
+            **self.institution_auth,
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_owner_can_view_private_album(self):
+        response = self.client.get(
+            f"/api/gallery/albums/{self.private_album.id}/photos/",
+            **self.auth,
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_upload_and_read_protected_photo(self):
+        with TemporaryDirectory() as tmp:
+            storage = FileSystemStorage(location=tmp)
+            field = GalleryMedia._meta.get_field("file")
+
+            with patch.object(field, "storage", storage):
+                response = self.client.post(
+                    "/api/gallery/photos/",
+                    data={
+                        "file": self.make_image(),
+                        "caption": "Gallery Test",
+                    },
+                    **self.auth,
+                )
+
+                self.assertEqual(response.status_code, 201)
+
+                photo_id = response.json()["id"]
+
+                response = self.client.get(
+                    f"/api/gallery/photos/{photo_id}/file/",
+                    **self.auth,
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response["Cache-Control"],
+                    "private, no-store",
+                )
+                self.assertTrue(
+                    b"".join(response.streaming_content)
+                )
+                response.close()
+
+    def test_private_photo_file_hidden_from_other_account(self):
+        with TemporaryDirectory() as tmp:
+            storage = FileSystemStorage(location=tmp)
+            field = GalleryMedia._meta.get_field("file")
+
+            with patch.object(field, "storage", storage):
+                response = self.client.post(
+                    "/api/gallery/photos/",
+                    data={
+                        "file": self.make_image(),
+                        "privacy": "private",
+                    },
+                    **self.auth,
+                )
+
+                self.assertEqual(response.status_code, 201)
+                photo_id = response.json()["id"]
+
+                response = self.client.get(
+                    f"/api/gallery/photos/{photo_id}/file/",
+                    **self.institution_auth,
+                        )
+
+                status = response.status_code
+                response.close()
+                self.assertEqual(status, 404)
+
+    def test_public_photo_inside_private_album_is_hidden(self):
+        with TemporaryDirectory() as tmp:
+            storage = FileSystemStorage(location=tmp)
+            field = GalleryMedia._meta.get_field("file")
+
+            with patch.object(field, "storage", storage):
+                response = self.client.post(
+                    "/api/gallery/photos/",
+                    data={
+                        "file": self.make_image(),
+                        "album_id": self.private_album.id,
+                        "privacy": "public",
+                    },
+                    **self.auth,
+                )
+
+                self.assertEqual(response.status_code, 201)
+                photo_id = response.json()["id"]
+
+                response = self.client.get(
+                    f"/api/gallery/photos/{photo_id}/file/",
+                    **self.institution_auth,
+                        )
+
+                status = response.status_code
+                response.close()
+                self.assertEqual(status, 404)
+
+    def test_other_account_cannot_update_album(self):
+        response = self.client.patch(
+            f"/api/gallery/albums/{self.public_album.id}/",
+            data=json.dumps({"name": "Hacked"}),
+            content_type="application/json",
+            **self.institution_auth,
+        )
+        self.assertEqual(response.status_code, 404)
