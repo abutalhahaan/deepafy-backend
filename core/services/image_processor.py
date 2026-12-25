@@ -40,6 +40,13 @@ IMAGE_PRESETS = {
         "quality": 85,
     },
 
+    "gallery": {
+        "width": 2048,
+        "height": 2048,
+        "max_size_kb": 2048,
+        "quality": 85,
+    },
+
     "editor": {
         "width": 1600,
         "height": 1000,
@@ -105,7 +112,7 @@ def process_image(uploaded_file, preset):
 
     if preset == "achievement_certificate":
         pass
-    elif preset == "editor":
+    elif preset in ("editor", "gallery"):
         image.thumbnail(
             (target_width, target_height),
             Image.Resampling.LANCZOS,

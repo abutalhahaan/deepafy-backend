@@ -34,7 +34,7 @@ class ImageProcessorTests(TestCase):
                 result.seek(0)
                 processed_image = Image.open(result)
 
-                if preset == "editor":
+                if preset in ("editor", "gallery"):
                     self.assertLessEqual(
                         processed_image.width,
                         settings["width"],
@@ -71,7 +71,7 @@ class ImageProcessorTests(TestCase):
                 result.seek(0)
                 processed_image = Image.open(result)
 
-                if preset == "editor":
+                if preset in ("editor", "gallery"):
                     self.assertLessEqual(
                         processed_image.width,
                         settings["width"],
@@ -108,7 +108,7 @@ class ImageProcessorTests(TestCase):
                 result.seek(0)
                 processed_image = Image.open(result)
 
-                if preset == "editor":
+                if preset in ("editor", "gallery"):
                     self.assertLessEqual(
                         processed_image.width,
                         settings["width"],
