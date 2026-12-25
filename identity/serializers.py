@@ -263,6 +263,7 @@ class JobExperienceSerializer(serializers.ModelSerializer):
             "id",
             "professional_account",
             "company",
+            "company_username",
             "job_title",
             "employment_type",
             "location",

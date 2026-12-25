@@ -631,6 +631,17 @@ urlpatterns += [
     ),
 
     path(
+        "personal-accounts/<int:personal_account_id>/achievements/",
+        views.personal_achievement_list_create,
+        name="personal-achievement-list-create",
+    ),
+    path(
+        "personal-accounts/<int:personal_account_id>/achievements/<int:achievement_id>/",
+        views.personal_achievement_update_delete,
+        name="personal-achievement-update-delete",
+    ),
+
+    path(
         "personal-accounts/<int:personal_account_id>/future-goals/",
         views.personal_future_goal_list_create,
         name="personal-future-goal-list-create",
@@ -644,6 +655,12 @@ urlpatterns += [
 
 
 urlpatterns += [
+    path(
+        "personal-accounts/username/<str:username>/achievements/",
+        views.public_personal_achievements_by_username,
+        name="public-personal-achievements",
+    ),
+
     path(
         "personal-accounts/username/<str:username>/future-goals/",
         views.public_personal_future_goals_by_username,
@@ -678,4 +695,12 @@ urlpatterns += [
         name="public-personal-free-time-activities",
     ),
 
+]
+
+urlpatterns += [
+    path(
+        "personal-accounts/<int:personal_account_id>/achievements/<int:achievement_id>/certificate/",
+        views.personal_achievement_certificate,
+        name="personal-achievement-certificate",
+    ),
 ]

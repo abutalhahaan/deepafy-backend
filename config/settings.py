@@ -190,6 +190,7 @@ CSRF_TRUSTED_ORIGINS = [
 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+PROTECTED_MEDIA_ROOT = BASE_DIR / "protected_media"
 
 AUTH_USER_MODEL = "identity.UserIdentity"
 

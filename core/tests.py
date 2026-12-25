@@ -51,7 +51,11 @@ class ImageProcessorTests(TestCase):
                 else:
                     self.assertEqual(
                         processed_image.size,
-                        (settings["width"], settings["height"]),
+                        (
+                    (1200, 800)
+                    if settings["width"] is None
+                    else (settings["width"], settings["height"])
+                ),
                     )
                 self.assertEqual(processed_image.format, "JPEG")
                 self.assertTrue(result.name.endswith(".jpg"))
@@ -84,7 +88,11 @@ class ImageProcessorTests(TestCase):
                 else:
                     self.assertEqual(
                         processed_image.size,
-                        (settings["width"], settings["height"]),
+                        (
+                    (1200, 800)
+                    if settings["width"] is None
+                    else (settings["width"], settings["height"])
+                ),
                     )
                 self.assertEqual(processed_image.format, "PNG")
                 self.assertTrue(result.name.endswith(".png"))
@@ -117,7 +125,11 @@ class ImageProcessorTests(TestCase):
                 else:
                     self.assertEqual(
                         processed_image.size,
-                        (settings["width"], settings["height"]),
+                        (
+                    (1200, 800)
+                    if settings["width"] is None
+                    else (settings["width"], settings["height"])
+                ),
                     )
                 self.assertEqual(processed_image.format, "WEBP")
                 self.assertTrue(result.name.endswith(".webp"))

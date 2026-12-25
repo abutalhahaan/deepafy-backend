@@ -8152,6 +8152,332 @@ def public_profile_by_username(request, username):
     )
 
 
+
+# ================= PERSONAL ACHIEVEMENTS =================
+
+from .models import PersonalAchievement
+
+
+def serialize_personal_achievement(item):
+    return {
+        "id": item.id,
+        "title": item.title,
+        "category": item.category,
+        "issuing_organization": item.issuing_organization,
+        "achievement_date": (
+            item.achievement_date.isoformat()
+            if item.achievement_date else None
+        ),
+        "description": item.description,
+        "certificate": (
+            (
+                __import__(
+                    "django.urls",
+                    fromlist=["reverse"],
+                ).reverse(
+                    "personal-achievement-certificate",
+                    kwargs={
+                        "personal_account_id": item.personal_account_id,
+                        "achievement_id": item.id,
+                    },
+                )
+                if item.certificate else None
+            )
+        ),
+        "privacy": item.privacy,
+        "display_order": item.display_order,
+        "created_at": item.created_at.isoformat(),
+        "updated_at": item.updated_at.isoformat(),
+    }
+
+
+def parse_achievement_data(request):
+    if request.content_type and request.content_type.startswith(
+        "multipart/form-data"
+    ):
+        if request.method == "POST":
+            return request.POST, request.FILES, None
+
+        try:
+            parser = MultiPartParser(
+                request.META,
+                request,
+                request.upload_handlers,
+                request.encoding,
+            )
+            data, files = parser.parse()
+            return data, files, None
+        except MultiPartParserError:
+            return None, None, "Invalid multipart data."
+
+    try:
+        data = json.loads(request.body or "{}")
+        if not isinstance(data, dict):
+            raise ValueError
+        return data, {}, None
+    except (ValueError, TypeError):
+        return None, None, "Invalid JSON."
+
+
+def update_achievement_fields(item, data, files, creating=False):
+    if creating or "title" in data:
+        title = data.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Title is required.")
+        if len(title.strip()) > 255:
+            raise ValueError("Title is too long.")
+        item.title = title.strip()
+
+    for field, limit in [
+        ("category", 100),
+        ("issuing_organization", 255),
+    ]:
+        if field in data:
+            value = data[field]
+            if not isinstance(value, str) or len(value) > limit:
+                raise ValueError(f"Invalid {field}.")
+            setattr(item, field, value.strip())
+
+    if "description" in data:
+        value = data["description"]
+        if not isinstance(value, str):
+            raise ValueError("Invalid description.")
+        item.description = value
+
+    if "achievement_date" in data:
+        value = data["achievement_date"]
+        try:
+            item.achievement_date = (
+                date.fromisoformat(value) if value else None
+            )
+        except (TypeError, ValueError):
+            raise ValueError("Invalid achievement date.")
+
+    if "privacy" in data:
+        if data["privacy"] not in {"public", "connections", "private"}:
+            raise ValueError("Invalid privacy.")
+        item.privacy = data["privacy"]
+
+    if "display_order" in data:
+        value = data["display_order"]
+        if isinstance(value, bool):
+            raise ValueError("Invalid display order.")
+        try:
+            order = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid display order.")
+        if str(order) != str(value) or order < 0:
+            raise ValueError("Invalid display order.")
+        item.display_order = order
+
+    if "remove_certificate" in data:
+        if data["remove_certificate"] in (True, "true", "1", 1):
+            item.certificate = None
+
+    if "certificate" in files:
+        certificate = files["certificate"]
+
+        if certificate.size > 10 * 1024 * 1024:
+            raise ValueError("Certificate must be under 10 MB.")
+
+        item.certificate = process_image(
+            certificate,
+            preset="achievement_certificate",
+        )
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def personal_achievement_list_create(request, personal_account_id):
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+    if error is not None:
+        return error
+
+    if request.method == "GET":
+        items = account.achievements.filter(is_active=True)
+        return JsonResponse({
+            "results": [
+                serialize_personal_achievement(item)
+                for item in items
+            ]
+        })
+
+    data, files, error = parse_achievement_data(request)
+    if error:
+        return JsonResponse({"detail": error}, status=400)
+
+    item = PersonalAchievement(personal_account=account)
+
+    try:
+        update_achievement_fields(item, data, files, creating=True)
+        item.save()
+    except ValueError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    return JsonResponse(
+        serialize_personal_achievement(item),
+        status=201,
+    )
+
+
+@csrf_exempt
+@require_http_methods(["PATCH", "DELETE"])
+def personal_achievement_update_delete(
+    request, personal_account_id, achievement_id
+):
+    account, error = get_authenticated_personal_account_by_id(
+        request, personal_account_id
+    )
+    if error is not None:
+        return error
+
+    item = PersonalAchievement.objects.filter(
+        id=achievement_id,
+        personal_account=account,
+        is_active=True,
+    ).first()
+
+    if item is None:
+        return JsonResponse(
+            {"detail": "Achievement not found."},
+            status=404,
+        )
+
+    if request.method == "DELETE":
+        item.is_active = False
+        item.save(update_fields=["is_active", "updated_at"])
+        return JsonResponse({"detail": "Achievement deleted."})
+
+    data, files, error = parse_achievement_data(request)
+    if error:
+        return JsonResponse({"detail": error}, status=400)
+
+    try:
+        update_achievement_fields(item, data, files)
+        item.save()
+    except ValueError as exc:
+        return JsonResponse({"detail": str(exc)}, status=400)
+
+    return JsonResponse(serialize_personal_achievement(item))
+
+
+
+@require_http_methods(["GET"])
+def get_visible_personal_achievements(request, account):
+    items = account.achievements.filter(is_active=True)
+    viewer = get_authenticated_identity(request)
+
+    source = None
+    target = resolve_account_for_identity(
+        account.identity, "personal"
+    )
+
+    if viewer is not None:
+        try:
+            source = resolve_active_account(request)
+        except AccountContextError:
+            source = None
+
+    is_personal = (
+        source is not None
+        and source["account_type"] == "personal"
+    )
+
+    is_owner = (
+        is_personal
+        and source["object_id"] == target["object_id"]
+    )
+
+    if not is_owner:
+        connected = False
+
+        if (
+            is_personal
+            and source["identity"].pk != target["identity"].pk
+        ):
+            result = get_account_connection_status(
+                source, target
+            )
+            connected = result.get("status") == "connected"
+
+        allowed = ["public"]
+
+        if connected:
+            allowed.append("connections")
+
+        items = items.filter(privacy__in=allowed)
+
+    return items
+
+
+@require_http_methods(["GET"])
+def personal_achievement_certificate(
+    request, personal_account_id, achievement_id
+):
+    from django.http import FileResponse
+
+    account = PersonalAccount.objects.select_related(
+        "identity"
+    ).filter(
+        id=personal_account_id,
+        is_active=True,
+        identity__is_active=True,
+    ).first()
+
+    if account is None:
+        return JsonResponse({"detail": "Not found."}, status=404)
+
+    item = get_visible_personal_achievements(
+        request, account
+    ).filter(id=achievement_id).first()
+
+    if item is None or not item.certificate:
+        return JsonResponse({"detail": "Not found."}, status=404)
+
+    try:
+        file_handle = item.certificate.open("rb")
+    except (FileNotFoundError, OSError):
+        return JsonResponse({"detail": "Not found."}, status=404)
+
+    response = FileResponse(file_handle)
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def public_personal_achievements_by_username(request, username):
+    account = PersonalAccount.objects.select_related(
+        "identity"
+    ).filter(
+        username=username,
+        is_active=True,
+        identity__is_active=True,
+    ).first()
+
+    if account is None:
+        return JsonResponse(
+            {"detail": "Personal account not found."},
+            status=404,
+        )
+
+    items = get_visible_personal_achievements(request, account)
+
+    results = []
+
+    for item in items:
+        data = serialize_personal_achievement(item)
+
+
+        results.append(data)
+
+    return JsonResponse({
+        "personal_account_id": account.id,
+        "results": results,
+    })
+
+
 # ================= PERSONAL FUTURE GOALS =================
 
 from .models import PersonalFutureGoal

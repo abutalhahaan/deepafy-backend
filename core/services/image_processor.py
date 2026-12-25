@@ -33,6 +33,13 @@ IMAGE_PRESETS = {
         "quality": 85,
     },
 
+    "achievement_certificate": {
+        "width": None,
+        "height": None,
+        "max_size_kb": 2048,
+        "quality": 85,
+    },
+
     "editor": {
         "width": 1600,
         "height": 1000,
@@ -96,7 +103,9 @@ def process_image(uploaded_file, preset):
         if image.mode not in ("RGB", "RGBA", "L", "LA"):
             image = image.convert("RGBA")
 
-    if preset == "editor":
+    if preset == "achievement_certificate":
+        pass
+    elif preset == "editor":
         image.thumbnail(
             (target_width, target_height),
             Image.Resampling.LANCZOS,

@@ -1,3 +1,4 @@
+from core.services.protected_storage import ProtectedMediaStorage
 import uuid
 
 from django.contrib.auth.models import AbstractBaseUser
@@ -805,6 +806,12 @@ class JobExperience(models.Model):
         max_length=255,
     )
 
+    company_username = models.CharField(
+        max_length=150,
+        blank=True,
+        default="",
+    )
+
     job_title = models.CharField(
         max_length=255,
     )
@@ -1111,6 +1118,72 @@ class PersonalResponsibility(models.Model):
     def __str__(self):
         return self.title    
 
+
+
+class PersonalAchievement(models.Model):
+
+    PRIVACY_CHOICES = [
+        ("public", "Public"),
+        ("connections", "Connections Only"),
+        ("private", "Only Me"),
+    ]
+
+    personal_account = models.ForeignKey(
+        PersonalAccount,
+        on_delete=models.CASCADE,
+        related_name="achievements",
+    )
+
+    title = models.CharField(max_length=255)
+
+    category = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+    )
+
+    issuing_organization = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+    )
+
+    achievement_date = models.DateField(
+        null=True,
+        blank=True,
+    )
+
+    description = models.TextField(
+        blank=True,
+        default="",
+    )
+
+    certificate = models.ImageField(
+        storage=ProtectedMediaStorage(),
+        upload_to="personal/achievements/",
+        null=True,
+        blank=True,
+    )
+
+    privacy = models.CharField(
+        max_length=20,
+        choices=PRIVACY_CHOICES,
+        default="private",
+    )
+
+    display_order = models.PositiveIntegerField(default=0)
+
+    is_active = models.BooleanField(default=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["display_order", "-achievement_date", "-id"]
+
+    def __str__(self):
+        return self.title
 
 
 class PersonalFutureGoal(models.Model):
