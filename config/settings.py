@@ -75,6 +75,7 @@ INSTALLED_APPS = [
     "jobs",
     "notifications",
     "activity",
+    "gallery",
     "corsheaders",
 ]
 
