@@ -1499,7 +1499,36 @@ def message_send(request):
             status=401,
         )
 
-    receiver_value = str(request.data.get("receiver", "")).strip()
+    raw_receivers = request.data.get("receivers")
+
+    if raw_receivers is None:
+        raw_receivers = [
+            item.strip()
+            for item in str(request.data.get("receiver", "")).split(",")
+            if item.strip()
+        ]
+
+    if not isinstance(raw_receivers, list):
+        return Response(
+            {"success": False, "detail": "Invalid recipient list."},
+            status=400,
+        )
+
+    if any(not isinstance(item, str) for item in raw_receivers):
+        return Response(
+            {"success": False, "detail": "Invalid recipient."},
+            status=400,
+        )
+
+    receivers = [item.strip() for item in raw_receivers if item.strip()]
+
+    if len({item.lower() for item in receivers}) != len(receivers):
+        return Response(
+            {"success": False, "detail": "Duplicate recipients are not allowed."},
+            status=400,
+        )
+
+    receiver_value = receivers[0] if receivers else ""
     body = str(request.data.get("body", "")).strip()
 
     photo_ids = request.data.get("gallery_photo_ids", [])
@@ -1519,15 +1548,50 @@ def message_send(request):
             status=400,
         )
 
-    if not body:
+    if not body and not photo_ids:
         return Response(
             {
                 "success": False,
-                "detail": "Message body is required.",
+                "detail": "Message or gallery photo is required.",
             },
             status=400,
         )
 
+    from django.db import transaction
+
+    if len(receivers) > 1 and request.data.get("facility_share") is not None:
+        return Response(
+            {"success": False, "detail": "Facility sharing supports one recipient."},
+            status=400,
+        )
+
+    responses = []
+
+    with transaction.atomic():
+        for receiver_value in receivers:
+            result = _message_send_single(
+                request, identity, receiver_value, body, photo_ids
+            )
+
+            if result.status_code >= 400:
+                transaction.set_rollback(True)
+                return result
+
+            responses.append(result.data["message"])
+
+    return Response(
+        {
+            "success": True,
+            "message": responses[0],
+            "messages": responses,
+        },
+        status=201,
+    )
+
+
+def _message_send_single(
+    request, identity, receiver_value, body, photo_ids
+):
     from django.db.models import Q
     from identity.models import UserIdentity
 
