@@ -170,6 +170,58 @@ def update_photo(
 
 
 
+
+
+@transaction.atomic
+def move_photos(owner, photo_ids, album_id=None):
+    if (
+        not isinstance(photo_ids, list)
+        or not photo_ids
+        or len(photo_ids) > 100
+        or any(
+            isinstance(item, bool)
+            or not isinstance(item, int)
+            or item < 1
+            for item in photo_ids
+        )
+        or len(set(photo_ids)) != len(photo_ids)
+    ):
+        raise ValidationError("Select 1 to 100 valid photos.")
+
+    album = None
+
+    if album_id is not None:
+        if (
+            isinstance(album_id, bool)
+            or not isinstance(album_id, int)
+            or album_id < 1
+        ):
+            raise ValidationError("Invalid album.")
+
+        album = GalleryAlbum.objects.get(
+            id=album_id,
+            owner=owner,
+        )
+
+    photos = list(
+        GalleryMedia.objects.select_for_update()
+        .filter(owner=owner, id__in=photo_ids)
+        .order_by("id")
+    )
+
+    if len(photos) != len(photo_ids):
+        raise ValidationError(
+            "One or more photos are unavailable."
+        )
+
+    for photo in photos:
+        photo.album = album
+        photo.full_clean()
+        photo.save()
+
+    return photos
+
+
 def delete_gallery_files(files):
     for storage, name in files:
         if name:
@@ -215,3 +267,47 @@ def delete_album(owner, album_id):
     transaction.on_commit(
         lambda: delete_gallery_files(files)
     )
+
+
+@transaction.atomic
+def delete_photos(owner, photo_ids):
+    if (
+        not isinstance(photo_ids, list)
+        or not photo_ids
+        or len(photo_ids) > 100
+        or any(
+            isinstance(item, bool)
+            or not isinstance(item, int)
+            or item < 1
+            for item in photo_ids
+        )
+        or len(set(photo_ids)) != len(photo_ids)
+    ):
+        raise ValidationError(
+            "Select 1 to 100 valid photos."
+        )
+
+    photos = list(
+        GalleryMedia.objects.select_for_update()
+        .filter(owner=owner, id__in=photo_ids)
+        .order_by("id")
+    )
+
+    if len(photos) != len(photo_ids):
+        raise ValidationError(
+            "One or more photos are unavailable."
+        )
+
+    files = [
+        (photo.file.storage, photo.file.name)
+        for photo in photos
+    ]
+
+    for photo in photos:
+        photo.delete()
+
+    transaction.on_commit(
+        lambda: delete_gallery_files(files)
+    )
+
+    return len(photos)

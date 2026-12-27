@@ -1,3 +1,4 @@
+from django.db import transaction
 import json
 
 from django.http import JsonResponse
@@ -176,14 +177,41 @@ def activity_create(request):
     except ActivityAccountError as exc:
         return JsonResponse({"detail": str(exc)}, status=403)
 
-    activity = Activity.objects.create(
-        **resolved["legacy_fields"],
-        **get_activity_publisher_filter(resolved),
-        created_by=identity,
-        category=category,
-        activity_type=activity_type,
-        content=content,
+    try:
+        gallery_photos = _resolve_activity_gallery_photos(
+            data, resolved, identity
+        )
+    except GallerySharePermissionError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=403,
+        )
+    except ValueError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=400,
+        )
+
+    gallery_media = (
+        gallery_photos[0]
+        if gallery_photos
+        else None
     )
+
+    with transaction.atomic():
+        activity = Activity.objects.create(
+            gallery_media=gallery_media,
+            **resolved["legacy_fields"],
+            **get_activity_publisher_filter(resolved),
+            created_by=identity,
+            category=category,
+            activity_type=activity_type,
+            content=content,
+        )
+
+        activity.gallery_media_items.set(
+            gallery_photos
+        )
 
     author = get_activity_account_author(
         resolved["account"],
@@ -200,6 +228,8 @@ def activity_create(request):
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
+            "gallery_photo": _activity_gallery_photo(activity),
+            "gallery_photos": _activity_gallery_photos(activity),
             "liked": False,
             "like_count": 0,
             "comment_count": 0,
@@ -209,6 +239,113 @@ def activity_create(request):
         },
         status=201,
     )
+
+
+class GallerySharePermissionError(Exception):
+    pass
+
+
+def _resolve_activity_gallery_photos(data, resolved, identity):
+    from identity.models import AccountType
+    from gallery.services import get_gallery
+
+    ids = data.get("gallery_media_ids")
+
+    if ids is None:
+        single = data.get("gallery_media_id")
+
+        if single is None:
+            return []
+
+        if isinstance(single, bool):
+            raise ValueError("Invalid gallery photo ID.")
+
+        try:
+            ids = [int(single)]
+        except (TypeError, ValueError):
+            raise ValueError("Invalid gallery photo ID.")
+
+    if not isinstance(ids, list):
+        raise ValueError("Invalid gallery photo list.")
+
+    if not ids:
+        return []
+
+    if (
+        len(ids) > 100
+        or any(
+            isinstance(item, bool)
+            or not isinstance(item, int)
+            or item < 1
+            for item in ids
+        )
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("Select 1 to 100 valid photos.")
+
+    if resolved["account_type"] not in {
+        "personal",
+        "institution",
+    }:
+        raise GallerySharePermissionError("Gallery sharing is unavailable.")
+
+    owner = AccountType.objects.filter(
+        identity=identity,
+        account_type=resolved["account_type"],
+        is_active=True,
+    ).first()
+
+    if owner is None:
+        raise GallerySharePermissionError("Gallery account not found.")
+
+    visible = get_gallery(owner)["media"].filter(
+        pk__in=ids
+    )
+
+    photos = {photo.pk: photo for photo in visible}
+
+    if len(photos) != len(ids):
+        raise GallerySharePermissionError(
+            "Only your public gallery photos can be shared."
+        )
+
+    return [photos[photo_id] for photo_id in ids]
+
+
+def _activity_gallery_photos(activity):
+    from gallery.services import get_gallery
+
+    photos = list(
+        activity.gallery_media_items.select_related(
+            "owner", "album"
+        ).order_by("pk")
+    )
+
+    if not photos and activity.gallery_media_id:
+        photo = activity.gallery_media
+        if photo is not None:
+            photos = [photo]
+
+    result = []
+
+    for photo in photos:
+        visible = get_gallery(photo.owner)["media"].filter(
+            pk=photo.pk
+        ).exists()
+
+        if visible:
+            result.append({
+                "id": photo.pk,
+                "caption": photo.caption,
+                "image_url": f"/api/gallery/photos/{photo.pk}/file/",
+            })
+
+    return result
+
+
+def _activity_gallery_photo(activity):
+    photos = _activity_gallery_photos(activity)
+    return photos[0] if photos else None
 
 
 def _serialize_activity_share_preview(activity):
@@ -251,6 +388,8 @@ def _serialize_activity_share_preview(activity):
         "category": original.category,
         "activity_type": original.activity_type,
         "content": original.content,
+        "gallery_photo": _activity_gallery_photo(original),
+        "gallery_photos": _activity_gallery_photos(original),
         "created_at": original.created_at,
         "like_count": ActivityLike.objects.filter(activity=original).count(),
         "comment_count": ActivityComment.objects.filter(activity=original).count(),
@@ -445,6 +584,8 @@ def _serialize_activity_feed(activities, actor_filter):
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
+            "gallery_photo": _activity_gallery_photo(activity),
+            "gallery_photos": _activity_gallery_photos(activity),
             "liked": liked,
             "saved": str(activity.pk) in saved_ids,
             "like_count": ActivityLike.objects.filter(
@@ -1005,14 +1146,41 @@ def institution_activity_create(request):
 
     institution = resolved["account"]
 
-    activity = Activity.objects.create(
-        **resolved["legacy_fields"],
-        **get_activity_publisher_filter(resolved),
-        created_by=identity,
-        category=category,
-        activity_type=activity_type,
-        content=content,
+    try:
+        gallery_photos = _resolve_activity_gallery_photos(
+            data, resolved, identity
+        )
+    except GallerySharePermissionError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=403,
+        )
+    except ValueError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=400,
+        )
+
+    gallery_media = (
+        gallery_photos[0]
+        if gallery_photos
+        else None
     )
+
+    with transaction.atomic():
+        activity = Activity.objects.create(
+            **resolved["legacy_fields"],
+            **get_activity_publisher_filter(resolved),
+            created_by=identity,
+            gallery_media=gallery_media,
+            category=category,
+            activity_type=activity_type,
+            content=content,
+        )
+
+        activity.gallery_media_items.set(
+            gallery_photos
+        )
 
     return JsonResponse(
         {
@@ -1027,6 +1195,8 @@ def institution_activity_create(request):
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
+            "gallery_photo": _activity_gallery_photo(activity),
+            "gallery_photos": _activity_gallery_photos(activity),
             "liked": False,
             "like_count": 0,
             "comment_count": 0,
@@ -1119,6 +1289,8 @@ def account_activity_profile_feed(request, account_type, username):
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
+            "gallery_photo": _activity_gallery_photo(activity),
+            "gallery_photos": _activity_gallery_photos(activity),
             "liked": liked,
             "like_count": ActivityLike.objects.filter(activity=activity).count(),
             "comment_count": ActivityComment.objects.filter(activity=activity).count(),
@@ -1218,6 +1390,8 @@ def institution_activity_feed(request, username):
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
+            "gallery_photo": _activity_gallery_photo(activity),
+            "gallery_photos": _activity_gallery_photos(activity),
             "liked": liked,
             "like_count": ActivityLike.objects.filter(
                 activity=activity

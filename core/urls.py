@@ -3,7 +3,15 @@ from django.urls import path
 
 from .views import central_popup_settings, feature_access_controls, update_feature_access, start_feature_trial, check_feature_access, premium_packages, premium_status, activate_premium, payment_methods, create_payment_transaction, review_payment_transaction, personal_font_styles, personal_font_favorites, editor_image_upload, messaging_appearance, messaging_appearance_update, messaging_appearance_image_update, dmail_inbox, dmail_mailbox_move, dmail_mailbox_list, dmail_send, dmail_reply, dmail_thread, dmail_sent, dmail_draft_save, dmail_draft_list, dmail_draft_update, dmail_draft_delete, dmail_draft_send, message_conversations, message_send, message_conversation_detail, message_send, calendar_list, calendar_favorites, animation_registry_list, animation_user_settings, animation_user_preferences_update, animation_admin_settings, animation_admin_account_settings
 
+from .views import messaging_attachment_file
+
 urlpatterns = [
+    path(
+        "messaging/attachments/<int:attachment_id>/file/",
+        messaging_attachment_file,
+        name="messaging-attachment-file",
+    ),
+
     path("language/preference/", user_language_preference, name="user-language-preference"),
     path("font/preference/", user_font_preference, name="user-font-preference"),
     path("messages/conversations/", message_conversations, name="message-conversations"),
@@ -47,4 +55,15 @@ urlpatterns = [
     path("feature-access/<str:feature_key>/trial/", start_feature_trial, name="start-feature-trial"),
     path("feature-access/<str:feature_key>/check/", check_feature_access, name="check-feature-access"),
     path("admin/feature-access/<str:feature_key>/<str:account_type>/", update_feature_access, name="admin-update-feature-access"),
+]
+
+
+from .views import dmail_file_download
+
+urlpatterns += [
+    path(
+        "dmail-files/<int:attachment_id>/",
+        dmail_file_download,
+        name="dmail-file-download",
+    ),
 ]

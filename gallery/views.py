@@ -4,6 +4,7 @@ from functools import wraps
 from django.core.exceptions import ValidationError, PermissionDenied
 from django.http import FileResponse, Http404, JsonResponse, HttpResponse
 from django.views.decorators.http import require_http_methods
+from django.views.decorators.csrf import csrf_exempt
 
 from identity.models import AccountType, PersonalAccount
 from institution.models import InstitutionProfile
@@ -15,6 +16,8 @@ from .services import (
     create_album,
     delete_album,
     delete_photo,
+    move_photos,
+    delete_photos,
     update_album,
     get_gallery,
     get_album_photos,
@@ -44,6 +47,55 @@ def read_json(request):
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object.")
     return data
+
+
+
+
+
+
+@csrf_exempt
+@require_authentication
+@require_http_methods(["POST"])
+@api_errors
+def photo_bulk_delete(request):
+    owner, error = resolve_active_workspace(request)
+
+    if error:
+        return error
+
+    data = read_json(request)
+
+    deleted_count = delete_photos(
+        owner,
+        data.get("photo_ids"),
+    )
+
+    return JsonResponse({
+        "deleted": deleted_count,
+    })
+
+
+@csrf_exempt
+@require_authentication
+@api_errors
+@require_http_methods(["POST"])
+def photo_bulk_move(request):
+    owner, error = resolve_active_workspace(request)
+
+    if error:
+        return error
+
+    data = read_json(request)
+
+    photos = move_photos(
+        owner,
+        data.get("photo_ids"),
+        data.get("album_id"),
+    )
+
+    return JsonResponse({
+        "photos": [serialize_photo(photo) for photo in photos],
+    })
 
 
 def serialize_album(album):
@@ -175,6 +227,7 @@ def album_photos(request, album_id, account_type=None, account_id=None):
     return JsonResponse({"photos": [serialize_photo(p) for p in photos]})
 
 
+@csrf_exempt
 @require_authentication
 @require_http_methods(["POST"])
 @api_errors
@@ -193,6 +246,7 @@ def album_create(request):
     return JsonResponse(serialize_album(album), status=201)
 
 
+@csrf_exempt
 @require_authentication
 @require_http_methods(["PATCH"])
 @api_errors
@@ -212,6 +266,7 @@ def album_update(request, album_id):
     return JsonResponse(serialize_album(album))
 
 
+@csrf_exempt
 @require_authentication
 @require_http_methods(["POST"])
 @api_errors
@@ -235,6 +290,7 @@ def photo_upload(request):
     return JsonResponse(serialize_photo(photo), status=201)
 
 
+@csrf_exempt
 @require_authentication
 @require_http_methods(["PATCH"])
 @api_errors
@@ -286,6 +342,7 @@ def photo_file(request, photo_id):
 
 
 
+@csrf_exempt
 @require_authentication
 @require_http_methods(["DELETE"])
 @api_errors
@@ -299,6 +356,7 @@ def album_delete(request, album_id):
     return HttpResponse(status=204)
 
 
+@csrf_exempt
 @require_authentication
 @require_http_methods(["DELETE"])
 @api_errors

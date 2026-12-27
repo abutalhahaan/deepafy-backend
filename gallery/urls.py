@@ -1,7 +1,20 @@
 from django.urls import path
 from . import views
 
+
 urlpatterns = [
+    path(
+        "photos/bulk-delete/",
+        views.photo_bulk_delete,
+        name="gallery-photo-bulk-delete",
+    ),
+
+    path(
+        "photos/bulk-move/",
+        views.photo_bulk_move,
+        name="gallery-photo-bulk-move",
+    ),
+
     path(
         "profiles/<str:account_type>/<int:profile_id>/",
         views.profile_gallery,

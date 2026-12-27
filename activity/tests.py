@@ -805,6 +805,133 @@ class ActivityCentralEngineAPITests(TestCase):
 
 
 
+
+    def gallery_test_photo(self, account_type, privacy="public"):
+        from gallery.models import GalleryMedia
+
+        identity = self.accounts[account_type]["identity"]
+
+        owner = AccountType.objects.get(
+            identity=identity,
+            account_type=account_type,
+        )
+
+        return GalleryMedia.objects.create(
+            owner=owner,
+            file="test/activity-gallery.jpg",
+            caption="Activity Gallery Test",
+            privacy=privacy,
+        )
+
+    def gallery_test_create(self, account_type, photo, endpoint="activity-create"):
+        return self.client.post(
+            reverse(endpoint),
+            data={
+                "activity_type": "status",
+                "category": (
+                    "education"
+                    if account_type == AccountType.Type.INSTITUTION
+                    else "personal"
+                ),
+                "content": "Gallery activity",
+                "gallery_media_id": photo.pk,
+            },
+            content_type="application/json",
+            **self.auth_headers(account_type),
+        )
+
+    def test_personal_gallery_public_photo_activity(self):
+        account_type = AccountType.Type.PERSONAL
+        photo = self.gallery_test_photo(account_type)
+
+        response = self.gallery_test_create(account_type, photo)
+
+        self.assertEqual(response.status_code, 201, response.content.decode())
+        self.assertEqual(response.json()["gallery_photo"]["id"], photo.pk)
+
+        activity = Activity.objects.get(pk=response.json()["id"])
+        self.assertEqual(activity.gallery_media_id, photo.pk)
+
+    def test_institution_gallery_public_photo_activity(self):
+        account_type = AccountType.Type.INSTITUTION
+        photo = self.gallery_test_photo(account_type)
+
+        for endpoint in ("activity-create", "institution-activity-create"):
+            with self.subTest(endpoint=endpoint):
+                response = self.gallery_test_create(
+                    account_type, photo, endpoint
+                )
+
+                self.assertEqual(
+                    response.status_code, 201, response.content.decode()
+                )
+                self.assertEqual(
+                    response.json()["gallery_photo"]["id"], photo.pk
+                )
+
+    def test_gallery_activity_rejects_private_photo(self):
+        for account_type in (
+            AccountType.Type.PERSONAL,
+            AccountType.Type.INSTITUTION,
+        ):
+            with self.subTest(account_type=account_type):
+                photo = self.gallery_test_photo(
+                    account_type, privacy="private"
+                )
+
+                response = self.gallery_test_create(account_type, photo)
+
+                self.assertEqual(response.status_code, 403)
+
+    def test_gallery_activity_rejects_other_account_photo(self):
+        personal = AccountType.Type.PERSONAL
+        institution = AccountType.Type.INSTITUTION
+
+        personal_photo = self.gallery_test_photo(personal)
+        institution_photo = self.gallery_test_photo(institution)
+
+        response = self.gallery_test_create(personal, institution_photo)
+        self.assertEqual(response.status_code, 403)
+
+        response = self.gallery_test_create(institution, personal_photo)
+        self.assertEqual(response.status_code, 403)
+
+    def test_gallery_activity_dynamic_privacy(self):
+        from activity.views import _activity_gallery_photo
+
+        account_type = AccountType.Type.PERSONAL
+        photo = self.gallery_test_photo(account_type)
+
+        response = self.gallery_test_create(account_type, photo)
+
+        self.assertEqual(response.status_code, 201)
+
+        activity = Activity.objects.get(pk=response.json()["id"])
+
+        self.assertEqual(
+            _activity_gallery_photo(activity)["id"],
+            photo.pk,
+        )
+
+        photo.privacy = "private"
+        photo.save()
+
+        activity.refresh_from_db()
+
+        self.assertIsNone(_activity_gallery_photo(activity))
+        self.assertEqual(activity.gallery_media_id, photo.pk)
+
+        photo.privacy = "public"
+        photo.save()
+
+        activity.refresh_from_db()
+
+        self.assertEqual(
+            _activity_gallery_photo(activity)["id"],
+            photo.pk,
+        )
+
+
 class WorkspaceAppearanceIsolationTests(TestCase):
     def setUp(self):
         self.identity = UserIdentity.objects.create(

@@ -1,5 +1,6 @@
 import re
-from django.db import models
+from django.db import models, transaction
+from django.db.models import Prefetch
 from django.core.exceptions import ValidationError
 import uuid
 
@@ -41,6 +42,138 @@ from core.services.animation import (
 from identity.permissions import get_authenticated_identity
 from identity.workspace_context import resolve_active_workspace
 from notifications.services import create_notification
+
+
+
+
+
+def _serialize_dmail_files(item):
+    return [
+        {
+            "id": attachment.id,
+            "name": attachment.original_name,
+            "size": attachment.file_size,
+            "content_type": attachment.content_type,
+            "file_url": f"/api/core/dmail-files/{attachment.id}/",
+        }
+        for attachment in item.file_attachments.all()
+    ]
+
+
+def _validate_dmail_files(request):
+    files = request.FILES.getlist("files")
+
+    if len(files) > 10:
+        return files, "Maximum 10 files are allowed."
+
+    for uploaded in files:
+        if uploaded.size > 25 * 1024 * 1024:
+            return files, "Each file must be within 25 MB."
+
+        if len(uploaded.name) > 255:
+            return files, "File name is too long."
+
+    return files, None
+
+
+def _save_dmail_files(dmail, files):
+    from core.models import DmailFileAttachment
+    from pathlib import PurePath
+
+    for uploaded in files:
+        name = PurePath(
+            uploaded.name.replace(chr(92), "/")
+        ).name
+
+        DmailFileAttachment.objects.create(
+            dmail=dmail,
+            file=uploaded,
+            original_name=name,
+            content_type=uploaded.content_type or "",
+            file_size=uploaded.size,
+        )
+
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def dmail_file_download(request, attachment_id):
+    from django.http import FileResponse
+    from core.models import DmailFileAttachment
+
+    identity = get_authenticated_identity(request)
+    account, error = resolve_active_workspace(request)
+
+    if error:
+        return error
+
+    if not identity or not account:
+        return Response(status=403)
+
+    attachment = (
+        DmailFileAttachment.objects
+        .filter(
+            id=attachment_id,
+            dmail__mailboxes__user=identity,
+            dmail__mailboxes__account_type=account.account_type,
+        )
+        .distinct()
+        .first()
+    )
+
+    if attachment is None:
+        return Response(status=404)
+
+    try:
+        response = FileResponse(
+            attachment.file.open("rb"),
+            as_attachment=True,
+            filename=attachment.original_name,
+            content_type="application/octet-stream",
+        )
+    except (FileNotFoundError, OSError):
+        return Response(status=404)
+
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+
+    return response
+
+
+def _dmail_mailbox_gallery_attachment_prefetch(account):
+    return Prefetch(
+        "dmail__gallery_attachments",
+        queryset=_gallery_attachment_prefetch(account).queryset,
+        to_attr="visible_gallery_attachments",
+    )
+
+
+def _gallery_attachment_prefetch(account):
+    from django.db.models import Prefetch, Q
+    from core.models import GalleryAttachment
+
+    return Prefetch(
+        "gallery_attachments",
+        queryset=GalleryAttachment.objects.filter(
+            Q(sender_account=account)
+            | Q(recipient_account=account)
+        ).order_by("id"),
+        to_attr="visible_gallery_attachments",
+    )
+
+
+def _serialize_gallery_attachments(item):
+    return [
+        {
+            "id": attachment.id,
+            "photo_id": attachment.photo_id,
+            "file_url": (
+                f"/api/core/messaging/attachments/"
+                f"{attachment.id}/file/"
+            ),
+        }
+        for attachment in item.visible_gallery_attachments
+    ]
 
 
 def _resolve_dmail_mailbox_account_type(receiver, sender_account_type):
@@ -1252,6 +1385,105 @@ def central_popup_settings(request):
         }
     )
 
+
+
+def _resolve_gallery_recipient(receiver, sender_account, requested_type):
+    from identity.models import AccountType
+
+    if requested_type is not None:
+        if not isinstance(requested_type, str):
+            return None, "Invalid receiver account type."
+
+        account_type = requested_type.strip().lower()
+    else:
+        account_type, error = _resolve_dmail_mailbox_account_type(
+            receiver,
+            sender_account.account_type,
+        )
+
+        if error:
+            return None, error
+
+    account = AccountType.objects.filter(
+        identity=receiver,
+        account_type=account_type,
+        is_active=True,
+    ).first()
+
+    if account is None:
+        return None, "Receiver account is unavailable."
+
+    return account, None
+
+
+def _save_message_gallery_attachments(
+    sender_account,
+    recipient_account,
+    photo_ids,
+    **channel,
+):
+    from django.core.exceptions import PermissionDenied
+    from core.services.gallery_attachment import create_gallery_attachments
+
+    try:
+        create_gallery_attachments(
+            sender_account=sender_account,
+            recipient_account=recipient_account,
+            photo_ids=photo_ids,
+            **channel,
+        )
+    except ValidationError as exc:
+        transaction.set_rollback(True)
+        return Response(
+            {"success": False, "detail": "; ".join(exc.messages)},
+            status=400,
+        )
+    except PermissionDenied as exc:
+        transaction.set_rollback(True)
+        return Response(
+            {"success": False, "detail": str(exc)},
+            status=403,
+        )
+
+    return None
+
+
+
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def messaging_attachment_file(request, attachment_id):
+    from django.core.exceptions import PermissionDenied
+    from django.http import FileResponse, Http404
+    from core.services.gallery_attachment import get_attachment_photo
+
+    viewer, error = resolve_active_workspace(request)
+
+    if error:
+        return error
+
+    try:
+        photo = get_attachment_photo(
+            attachment_id,
+            viewer,
+        )
+
+        response = FileResponse(
+            photo.file.open("rb")
+        )
+
+    except PermissionDenied:
+        raise Http404
+
+    except (FileNotFoundError, OSError):
+        raise Http404
+
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+
+    return response
+
 @api_view(["POST"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
@@ -1269,6 +1501,14 @@ def message_send(request):
 
     receiver_value = str(request.data.get("receiver", "")).strip()
     body = str(request.data.get("body", "")).strip()
+
+    photo_ids = request.data.get("gallery_photo_ids", [])
+
+    if not isinstance(photo_ids, list):
+        return Response(
+            {"success": False, "detail": "Invalid photo list."},
+            status=400,
+        )
 
     if not receiver_value:
         return Response(
@@ -1317,6 +1557,25 @@ def message_send(request):
             },
             status=400,
         )
+
+
+    if photo_ids:
+        sender_account, workspace_error = resolve_active_workspace(request)
+
+        if workspace_error:
+            return workspace_error
+
+        receiver_account, error = _resolve_gallery_recipient(
+            receiver,
+            sender_account,
+            request.data.get("receiver_account_type"),
+        )
+
+        if error:
+            return Response(
+                {"success": False, "detail": error},
+                status=400,
+            )
 
     facility_share_data = request.data.get("facility_share")
     shared_facility = None
@@ -1380,6 +1639,18 @@ def message_send(request):
             receiver=receiver,
             body=body,
         )
+
+
+        if photo_ids:
+            attachment_error = _save_message_gallery_attachments(
+                sender_account,
+                receiver_account,
+                photo_ids,
+                message=message,
+            )
+
+            if attachment_error:
+                return attachment_error
 
         conversation.save(update_fields=["updated_at"])
 
@@ -1453,9 +1724,15 @@ def message_conversation_detail(request, conversation_id):
             status=403,
         )
 
+    account_type, workspace_error = resolve_active_workspace(request)
+
+    if workspace_error:
+        return workspace_error
+
     messages = (
         Message.objects
         .select_related("sender", "receiver")
+        .prefetch_related(_gallery_attachment_prefetch(account_type))
         .filter(conversation=conversation)
         .order_by("created_at", "id")
     )
@@ -1478,6 +1755,7 @@ def message_conversation_detail(request, conversation_id):
                     "receiver_id": str(message.receiver.user_id),
                     "receiver_username": message.receiver.username,
                     "body": message.body,
+                    "gallery_attachments": _serialize_gallery_attachments(message),
                     "is_read": message.is_read,
                     "created_at": message.created_at,
                 }
@@ -1641,6 +1919,7 @@ def dmail_inbox(request):
             "dmail__sender",
             "dmail__receiver",
         )
+        .prefetch_related(_dmail_mailbox_gallery_attachment_prefetch(account_type))
         .order_by("-dmail__created_at")
     )
 
@@ -1660,6 +1939,8 @@ def dmail_inbox(request):
                 "sender_username": sender.username,
                 "subject": dmail.subject,
                 "body": dmail.body,
+                "gallery_attachments": _serialize_gallery_attachments(dmail),
+                "file_attachments": _serialize_dmail_files(dmail),
                 "is_read": mailbox.is_read,
                 "is_starred": mailbox.is_starred,
                 "is_important": mailbox.is_important,
@@ -1767,6 +2048,7 @@ def dmail_mailbox_list(request):
 @api_view(["POST"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def dmail_send(request):
     identity = get_authenticated_identity(request)
 
@@ -1793,77 +2075,173 @@ def dmail_send(request):
             status=400,
         )
 
-    receiver_value = str(request.data.get("receiver", "")).strip()
-    subject = str(request.data.get("subject", "")).strip()
-    body = str(request.data.get("body", "")).strip()
-
-    if not receiver_value:
-        return Response(
-            {
-                "success": False,
-                "detail": "Receiver is required.",
-            },
-            status=400,
-        )
-
-    if not subject and not body:
-        return Response(
-            {
-                "success": False,
-                "detail": "Subject or body is required.",
-            },
-            status=400,
-        )
 
     from django.db.models import Q
+    from core.models import DmailRecipient
 
-    receiver = (
-        identity.__class__.objects
-        .filter(
-            Q(username__iexact=receiver_value)
-            | Q(email__iexact=receiver_value)
-        )
-        .first()
+    subject = str(request.data.get("subject", "")).strip()
+    body = str(request.data.get("body", "")).strip()
+    photo_ids = request.data.get("gallery_photo_ids", [])
+    if isinstance(photo_ids, str):
+        import json
+        try:
+            photo_ids = json.loads(photo_ids)
+        except (ValueError, TypeError):
+            return Response({"detail": "Invalid gallery list."}, status=400)
+
+    uploaded_files, file_error = _validate_dmail_files(request)
+    if file_error:
+        return Response({"detail": file_error}, status=400)
+
+    def recipient_values(value):
+        if isinstance(value, str):
+            return [
+                item.strip()
+                for item in value.split(",")
+                if item.strip()
+            ]
+        if isinstance(value, list):
+            return [
+                item.strip()
+                for item in value
+                if isinstance(item, str) and item.strip()
+            ]
+        return None
+
+    to_values = recipient_values(
+        request.data.get("to", request.data.get("receiver", ""))
     )
+    cc_values = recipient_values(request.data.get("cc", []))
+    bcc_values = recipient_values(request.data.get("bcc", []))
 
-    if receiver is None:
+    if (
+        to_values is None
+        or cc_values is None
+        or bcc_values is None
+        or not isinstance(photo_ids, list)
+    ):
         return Response(
-            {
-                "success": False,
-                "detail": "Receiver not found.",
-            },
-            status=404,
-        )
-
-    if receiver.pk == identity.pk:
-        return Response(
-            {
-                "success": False,
-                "detail": "You cannot send a Dmail to yourself.",
-            },
+            {"success": False, "detail": "Invalid recipient or photo list."},
             status=400,
         )
 
-    receiver_account_type, receiver_error = (
-        _resolve_dmail_mailbox_account_type(
-            receiver,
-            account_type.account_type,
-        )
-    )
-    if receiver_error:
+    if not to_values:
         return Response(
-            {"success": False, "detail": receiver_error},
+            {"success": False, "detail": "Receiver is required."},
+            status=400,
+        )
+
+    if not subject and not body and not photo_ids and not uploaded_files:
+        return Response(
+            {"success": False, "detail": "Message or attachment is required."},
+            status=400,
+        )
+
+    recipients = []
+    seen_accounts = set()
+
+    recipient_groups = [
+        (DmailRecipient.RecipientType.TO, to_values),
+        (DmailRecipient.RecipientType.CC, cc_values),
+        (DmailRecipient.RecipientType.BCC, bcc_values),
+    ]
+
+    for recipient_type, values in recipient_groups:
+        for value in values:
+            receiver = identity.__class__.objects.filter(
+                Q(username__iexact=value)
+                | Q(email__iexact=value)
+            ).first()
+
+            if receiver is None:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": f"Recipient not found: {value}",
+                    },
+                    status=404,
+                )
+
+            if receiver.pk == identity.pk:
+                return Response(
+                    {
+                        "success": False,
+                        "detail": "You cannot send a Dmail to yourself.",
+                    },
+                    status=400,
+                )
+
+            explicit_account = (
+                request.data.get("receiver_account_type")
+                if recipient_type == DmailRecipient.RecipientType.TO
+                else None
+            )
+
+            receiver_account, error = _resolve_gallery_recipient(
+                receiver,
+                account_type,
+                explicit_account,
+            )
+
+            if error:
+                return Response(
+                    {"success": False, "detail": error},
+                    status=400,
+                )
+
+            if receiver_account.pk in seen_accounts:
+                continue
+
+            seen_accounts.add(receiver_account.pk)
+
+            recipients.append({
+                "identity": receiver,
+                "account": receiver_account,
+                "type": recipient_type,
+            })
+
+    primary = next(
+        (
+            item for item in recipients
+            if item["type"] == DmailRecipient.RecipientType.TO
+        ),
+        None,
+    )
+
+    if primary is None:
+        return Response(
+            {"success": False, "detail": "Primary receiver is required."},
             status=400,
         )
 
     dmail = Dmail.objects.create(
         sender=identity,
-        receiver=receiver,
+        receiver=primary["identity"],
         account_type=account_type.account_type,
         subject=subject,
         body=body,
         thread_id=uuid.uuid4(),
     )
+
+    DmailRecipient.objects.bulk_create([
+        DmailRecipient(
+            dmail=dmail,
+            recipient_account=item["account"],
+            recipient_type=item["type"],
+        )
+        for item in recipients
+    ])
+
+    if photo_ids:
+        attachment_error = _save_message_gallery_attachments(
+            account_type,
+            primary["account"],
+            photo_ids,
+            dmail=dmail,
+        )
+
+        if attachment_error:
+            return attachment_error
 
     DmailMailbox.objects.create(
         dmail=dmail,
@@ -1873,35 +2251,36 @@ def dmail_send(request):
         is_read=True,
     )
 
-    DmailMailbox.objects.create(
-        dmail=dmail,
-        user=receiver,
-        account_type=receiver_account_type,
-        folder="inbox",
-        is_read=False,
-    )
-
     sender_name = (
         f"{identity.first_name} {identity.last_name}"
     ).strip() or identity.username or identity.email
 
-    notification_message = (
-        f"{sender_name} sent you a new Dmail."
-    )
+    _save_dmail_files(dmail, uploaded_files)
+
+    notification_message = f"{sender_name} sent you a new Dmail."
 
     if subject:
         notification_message += f" Subject: {subject}"
 
-    create_notification(
-        user=receiver,
-        category="message",
-        notification_type="new_dmail",
-        title="New Dmail",
-        message=notification_message,
-        source="dmail",
-        action_url="/messages",
-        priority="normal",
-    )
+    for item in recipients:
+        DmailMailbox.objects.create(
+            dmail=dmail,
+            user=item["identity"],
+            account_type=item["account"].account_type,
+            folder="inbox",
+            is_read=False,
+        )
+
+        create_notification(
+            user=item["identity"],
+            category="message",
+            notification_type="new_dmail",
+            title="New Dmail",
+            message=notification_message,
+            source="dmail",
+            action_url="/messages",
+            priority="normal",
+        )
 
     return Response(
         {
@@ -1909,11 +2288,12 @@ def dmail_send(request):
             "message": "Dmail sent successfully.",
             "dmail": {
                 "id": dmail.id,
-                "receiver_id": str(receiver.user_id),
-                "receiver_username": receiver.username,
-                "receiver_email": receiver.email,
+                "receiver_id": str(primary["identity"].user_id),
+                "receiver_username": primary["identity"].username,
+                "receiver_email": primary["identity"].email,
                 "subject": dmail.subject,
                 "created_at": dmail.created_at,
+                "recipient_count": len(recipients),
             },
         },
         status=201,
@@ -1972,15 +2352,6 @@ def dmail_reply(request, message_id):
             status=404,
         )
 
-    if identity.pk not in {parent.sender_id, parent.receiver_id}:
-        return Response(
-            {
-                "success": False,
-                "detail": "You do not have access to this message.",
-            },
-            status=403,
-        )
-
     body = str(request.data.get("body", "")).strip()
     subject = str(request.data.get("subject", "")).strip()
 
@@ -1993,28 +2364,73 @@ def dmail_reply(request, message_id):
             status=400,
         )
 
-    receiver = parent.sender if identity.pk == parent.receiver_id else parent.receiver
 
-    if receiver is None:
+    from core.models import DmailRecipient
+    from identity.models import AccountType
+
+    reply_all = request.data.get("reply_all", False)
+
+    if not isinstance(reply_all, bool):
         return Response(
-            {
-                "success": False,
-                "detail": "Reply receiver not found.",
-            },
+            {"success": False, "detail": "Invalid reply_all value."},
             status=400,
         )
 
-    receiver_account_type, receiver_error = (
-        _resolve_dmail_mailbox_account_type(
-            receiver,
-            account_type.account_type,
+    original_recipients = list(
+        parent.recipients.select_related(
+            "recipient_account__identity"
         )
     )
-    if receiver_error:
+
+    original_sender = AccountType.objects.filter(
+        identity=parent.sender,
+        account_type=parent.account_type,
+        is_active=True,
+    ).first()
+
+    candidates = []
+
+    if original_sender and original_sender.pk != account_type.pk:
+        candidates.append(original_sender)
+    else:
+        candidates.extend(
+            item.recipient_account
+            for item in original_recipients
+            if item.recipient_type == "to"
+            and item.recipient_account.pk != account_type.pk
+        )
+
+    is_bcc = any(
+        item.recipient_type == "bcc"
+        and item.recipient_account.pk == account_type.pk
+        for item in original_recipients
+    )
+
+    if reply_all and not is_bcc:
+        candidates.extend(
+            item.recipient_account
+            for item in original_recipients
+            if item.recipient_type in ("to", "cc")
+            and item.recipient_account.pk != account_type.pk
+        )
+
+    reply_accounts = []
+    seen = set()
+
+    for candidate in candidates:
+        if candidate.is_active and candidate.pk not in seen:
+            seen.add(candidate.pk)
+            reply_accounts.append(candidate)
+
+    if not reply_accounts:
         return Response(
-            {"success": False, "detail": receiver_error},
+            {"success": False, "detail": "Reply receiver not found."},
             status=400,
         )
+
+    primary_account = reply_accounts[0]
+    receiver = primary_account.identity
+    receiver_account_type = primary_account.account_type
 
     thread_id = parent.thread_id or uuid.uuid4()
 
@@ -2028,9 +2444,20 @@ def dmail_reply(request, message_id):
         parent=parent,
     )
 
+
+    DmailRecipient.objects.bulk_create([
+        DmailRecipient(
+            dmail=dmail,
+            recipient_account=recipient,
+            recipient_type="to" if index == 0 else "cc",
+        )
+        for index, recipient in enumerate(reply_accounts)
+    ])
+
     if parent.thread_id is None:
         parent.thread_id = thread_id
         parent.save(update_fields=["thread_id", "updated_at"])
+
 
     DmailMailbox.objects.create(
         dmail=dmail,
@@ -2040,35 +2467,34 @@ def dmail_reply(request, message_id):
         is_read=True,
     )
 
-    DmailMailbox.objects.create(
-        dmail=dmail,
-        user=receiver,
-        account_type=receiver_account_type,
-        folder="inbox",
-        is_read=False,
-    )
-
     sender_name = (
         f"{identity.first_name} {identity.last_name}"
     ).strip() or identity.username or identity.email
 
-    notification_message = (
-        f"{sender_name} replied to your Dmail."
-    )
+    notification_message = f"{sender_name} replied to your Dmail."
 
     if dmail.subject:
         notification_message += f" Subject: {dmail.subject}"
 
-    create_notification(
-        user=receiver,
-        category="message",
-        notification_type="new_dmail",
-        title="Dmail Reply",
-        message=notification_message,
-        source="dmail",
-        action_url="/messages",
-        priority="normal",
-    )
+    for recipient in reply_accounts:
+        DmailMailbox.objects.create(
+            dmail=dmail,
+            user=recipient.identity,
+            account_type=recipient.account_type,
+            folder="inbox",
+            is_read=False,
+        )
+
+        create_notification(
+            user=recipient.identity,
+            category="message",
+            notification_type="new_dmail",
+            title="Dmail Reply",
+            message=notification_message,
+            source="dmail",
+            action_url="/messages",
+            priority="normal",
+        )
 
     return Response(
         {
@@ -2141,20 +2567,12 @@ def dmail_thread(request, message_id):
             status=404,
         )
 
-    if identity.pk not in {message.sender_id, message.receiver_id}:
-        return Response(
-            {
-                "success": False,
-                "detail": "You do not have access to this message.",
-            },
-            status=403,
-        )
-
     thread_id = message.thread_id or message.id
 
     messages = (
         Dmail.objects
         .select_related("sender", "receiver")
+        .prefetch_related(_gallery_attachment_prefetch(account_type))
         .filter(
             thread_id=thread_id,
             mailboxes__user=identity,
@@ -2163,6 +2581,33 @@ def dmail_thread(request, message_id):
         .distinct()
         .order_by("created_at", "id")
     )
+
+    def serialize_recipients(item):
+        result = {"to": [], "cc": [], "bcc": []}
+
+        sender_account = (
+            item.sender_id == identity.pk
+            and item.account_type == account_type.account_type
+        )
+
+        for recipient in item.recipients.select_related(
+            "recipient_account__identity"
+        ):
+            account = recipient.recipient_account
+            recipient_identity = account.identity
+            kind = recipient.recipient_type
+
+            if kind == "bcc":
+                if not sender_account and account.pk != account_type.pk:
+                    continue
+
+            result[kind].append({
+                "account_id": account.pk,
+                "account_type": account.account_type,
+                "username": recipient_identity.username,
+            })
+
+        return result
 
     return Response(
         {
@@ -2175,10 +2620,13 @@ def dmail_thread(request, message_id):
                     "thread_id": str(item.thread_id) if item.thread_id else None,
                     "sender_id": str(item.sender.user_id),
                     "sender_username": item.sender.username,
+                    "recipients": serialize_recipients(item),
                     "receiver_id": str(item.receiver.user_id) if item.receiver else None,
                     "receiver_username": item.receiver.username if item.receiver else None,
                     "subject": item.subject,
                     "body": item.body,
+                    "gallery_attachments": _serialize_gallery_attachments(item),
+                "file_attachments": _serialize_dmail_files(item),
                     "created_at": item.created_at,
                 }
                 for item in messages
@@ -2229,6 +2677,7 @@ def dmail_sent(request):
             "dmail__sender",
             "dmail__receiver",
         )
+        .prefetch_related(_dmail_mailbox_gallery_attachment_prefetch(account_type))
         .order_by("-dmail__created_at")
     )
 
@@ -2250,6 +2699,8 @@ def dmail_sent(request):
                 "receiver_username": receiver.username if receiver else None,
                 "subject": dmail.subject,
                 "body": dmail.body,
+                "gallery_attachments": _serialize_gallery_attachments(dmail),
+                "file_attachments": _serialize_dmail_files(dmail),
                 "is_read": mailbox.is_read,
                 "is_starred": mailbox.is_starred,
                 "is_important": mailbox.is_important,

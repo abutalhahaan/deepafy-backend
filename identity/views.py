@@ -2426,9 +2426,13 @@ def identity_search(request):
     identities = (
         UserIdentity.objects
         .filter(
-            Q(username__icontains=query)
-            | Q(first_name__icontains=query)
-            | Q(last_name__icontains=query)
+            Q(username__istartswith=query)
+            if request.GET.get("username_only") == "1"
+            else (
+                Q(username__icontains=query)
+                | Q(first_name__icontains=query)
+                | Q(last_name__icontains=query)
+            )
         )
         .filter(is_active=True)
         .order_by("username", "id")[:20]

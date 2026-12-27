@@ -46,6 +46,20 @@ class Activity(models.Model):
         related_name="created_activities",
     )
 
+    gallery_media = models.ForeignKey(
+        "gallery.GalleryMedia",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="activities",
+    )
+
+    gallery_media_items = models.ManyToManyField(
+        "gallery.GalleryMedia",
+        blank=True,
+        related_name="multi_activities",
+    )
+
     shared_from = models.ForeignKey(
         "self",
         on_delete=models.CASCADE,

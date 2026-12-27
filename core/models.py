@@ -1153,6 +1153,48 @@ class Dmail(TimeStampedModel):
         return f"{self.sender_id} -> {self.receiver_id}"
 
 
+
+
+class DmailRecipient(TimeStampedModel):
+    class RecipientType(models.TextChoices):
+        TO = "to", "To"
+        CC = "cc", "Cc"
+        BCC = "bcc", "Bcc"
+
+    dmail = models.ForeignKey(
+        "core.Dmail",
+        on_delete=models.CASCADE,
+        related_name="recipients",
+    )
+
+    recipient_account = models.ForeignKey(
+        "identity.AccountType",
+        on_delete=models.CASCADE,
+        related_name="received_dmail_recipients",
+    )
+
+    recipient_type = models.CharField(
+        max_length=10,
+        choices=RecipientType.choices,
+        default=RecipientType.TO,
+    )
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["dmail", "recipient_account"],
+                name="unique_dmail_recipient_account",
+            )
+        ]
+
+    def __str__(self):
+        return (
+            f"Dmail {self.dmail_id} - "
+            f"Account {self.recipient_account_id} - "
+            f"{self.recipient_type}"
+        )
+
 class DmailMailbox(TimeStampedModel):
     FOLDER_TYPES = [
         ("inbox", "Inbox"),
@@ -1392,3 +1434,94 @@ class UserFontPreference(TimeStampedModel):
 
     def __str__(self):
         return f"{self.identity} - {self.english_font.font_key} / {self.bangla_font.font_key}"
+
+
+class GalleryAttachment(TimeStampedModel):
+    photo = models.ForeignKey(
+        "gallery.GalleryMedia",
+        on_delete=models.CASCADE,
+        related_name="message_attachments",
+    )
+
+    sender_account = models.ForeignKey(
+        AccountType,
+        on_delete=models.CASCADE,
+        related_name="sent_gallery_attachments",
+    )
+
+    recipient_account = models.ForeignKey(
+        AccountType,
+        on_delete=models.CASCADE,
+        related_name="received_gallery_attachments",
+    )
+
+    message = models.ForeignKey(
+        "Message",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="gallery_attachments",
+    )
+
+    dmail = models.ForeignKey(
+        "Dmail",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="gallery_attachments",
+    )
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(message__isnull=False, dmail__isnull=True)
+                    | models.Q(message__isnull=True, dmail__isnull=False)
+                ),
+                name="gallery_attachment_one_channel",
+            ),
+            models.UniqueConstraint(
+                fields=["message", "photo"],
+                name="unique_message_gallery_photo",
+            ),
+            models.UniqueConstraint(
+                fields=["dmail", "photo"],
+                name="unique_dmail_gallery_photo",
+            ),
+        ]
+
+        indexes = [
+            models.Index(
+                fields=["recipient_account", "photo"],
+                name="gallery_attach_access_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Photo {self.photo_id} to Account {self.recipient_account_id}"
+
+
+def dmail_file_upload_path(instance, filename):
+    import uuid
+    from pathlib import PurePath
+
+    extension = PurePath(filename).suffix.lower()
+    return f"dmail/attachments/{uuid.uuid4().hex}{extension}"
+
+
+class DmailFileAttachment(TimeStampedModel):
+    dmail = models.ForeignKey(
+        "core.Dmail",
+        on_delete=models.CASCADE,
+        related_name="file_attachments",
+    )
+    file = models.FileField(
+        upload_to=dmail_file_upload_path,
+        max_length=500,
+    )
+    original_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=150, blank=True)
+    file_size = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        ordering = ["id"]
