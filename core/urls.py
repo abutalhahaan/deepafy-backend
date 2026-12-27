@@ -5,6 +5,8 @@ from .views import central_popup_settings, feature_access_controls, update_featu
 
 from .views import messaging_attachment_file
 
+from .views import dmail_recipient_search
+
 urlpatterns = [
     path(
         "messaging/attachments/<int:attachment_id>/file/",
@@ -22,6 +24,7 @@ urlpatterns = [
     path("messaging/mailbox/", dmail_mailbox_list, name="dmail-mailbox-list"),
     path("messaging/<int:message_id>/mailbox/", dmail_mailbox_move, name="dmail-mailbox-move"),
     path("messaging/send/", dmail_send, name="dmail-send"),
+    path("messaging/recipient-search/", dmail_recipient_search, name="dmail-recipient-search"),
     path("messaging/<int:message_id>/reply/", dmail_reply, name="dmail-reply"),
     path("messaging/<int:message_id>/thread/", dmail_thread, name="dmail-thread"),
     path("messaging/sent/", dmail_sent, name="dmail-sent"),

@@ -2045,6 +2045,83 @@ def dmail_mailbox_list(request):
     )
 
 
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def dmail_recipient_search(request):
+    from django.db.models import Q
+
+    identity = get_authenticated_identity(request)
+    account, error = resolve_active_workspace(request)
+
+    if error:
+        return error
+
+    if account is None:
+        return Response({"results": []})
+
+    query = request.query_params.get("q", "").strip().lstrip("@")
+
+    if not query:
+        return Response({"results": []})
+
+    identity_model = identity.__class__
+
+    candidates = identity_model.objects.filter(
+        username__icontains=query,
+        is_active=True,
+    ).exclude(pk=identity.pk).order_by("username", "pk")
+
+    sent = Dmail.objects.filter(
+        sender=identity,
+        account_type=account.account_type,
+    ).order_by("-created_at", "-pk")
+
+    recent_ids = []
+    seen = set()
+
+    for mail in sent:
+        ids = list(mail.recipients.values_list(
+            "recipient_account__identity_id", flat=True
+        ))
+
+        if mail.receiver_id:
+            ids.append(mail.receiver_id)
+
+        for recipient_id in ids:
+            if recipient_id not in seen:
+                seen.add(recipient_id)
+                recent_ids.append(recipient_id)
+
+    candidate_map = {item.pk: item for item in candidates}
+
+    ordered = [
+        candidate_map[pk]
+        for pk in recent_ids
+        if pk in candidate_map
+    ]
+
+    ordered.extend(
+        item for item in candidates
+        if item.pk not in seen
+    )
+
+    return Response({
+        "results": [
+            {
+                "id": item.pk,
+                "user_id": str(item.user_id),
+                "username": item.username,
+                "first_name": item.first_name,
+                "last_name": item.last_name,
+                "previously_sent": item.pk in seen,
+            }
+            for item in ordered[:20]
+        ]
+    })
+
+
 @api_view(["POST"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
