@@ -948,3 +948,141 @@ class DmailWorkspaceIsolationTests(TestCase):
             HTTP_X_DEEPAFY_WORKSPACE="institution",
         )
         self.assertEqual(personal_institution_inbox.status_code, 403)
+
+
+class DmailCrossAccountRoutingTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+        self.personal = UserIdentity.objects.create(
+            username="routing_personal",
+            email="routing_personal@example.com",
+            is_active=True,
+        )
+        self.institution = UserIdentity.objects.create(
+            username="routing_institution",
+            email="routing_institution@example.com",
+            is_active=True,
+        )
+
+        for identity in (self.personal, self.institution):
+            identity.set_password("TestPassword123!")
+            identity.save()
+
+        self.personal_account = AccountType.objects.create(
+            identity=self.personal,
+            account_type="personal",
+            is_primary=True,
+            is_active=True,
+        )
+        self.institution_account = AccountType.objects.create(
+            identity=self.institution,
+            account_type="institution",
+            is_primary=True,
+            is_active=True,
+        )
+
+    def send_and_verify(self, sender, receiver, sender_type, receiver_type, receiver_account, explicit):
+        self.client.credentials()
+
+        login_response = self.client.post(
+            "/api/identity/login/",
+            {
+                "identifier": sender.username,
+                "password": "TestPassword123!",
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            login_response.status_code,
+            200,
+            login_response.json(),
+        )
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {login_response.json()['access']}"
+        )
+
+        payload = {
+            "receiver": receiver.username,
+            "subject": f"{sender_type} to {receiver_type} explicit={explicit}",
+            "body": "Cross-account routing test",
+        }
+
+        if explicit:
+            payload["receiver_account_type"] = receiver_type
+
+        response = self.client.post(
+            "/api/core/messaging/send/",
+            payload,
+            format="json",
+            HTTP_X_DEEPAFY_WORKSPACE=sender_type,
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+
+        mail = Dmail.objects.get(
+            sender=sender,
+            receiver=receiver,
+            subject=payload["subject"],
+        )
+
+        self.assertTrue(
+            mail.recipients.filter(recipient_account=receiver_account).exists()
+        )
+
+        self.assertTrue(
+            DmailMailbox.objects.filter(
+                dmail=mail,
+                user=receiver,
+                account_type=receiver_type,
+                folder="inbox",
+            ).exists()
+        )
+
+        self.assertTrue(
+            DmailMailbox.objects.filter(
+                dmail=mail,
+                user=sender,
+                account_type=sender_type,
+                folder="sent",
+            ).exists()
+        )
+
+        self.assertFalse(
+            DmailMailbox.objects.filter(
+                dmail=mail,
+                user=receiver,
+                account_type=sender_type,
+                folder="inbox",
+            ).exists()
+        )
+
+    def test_personal_to_institution_automatic(self):
+        self.send_and_verify(
+            self.personal, self.institution,
+            "personal", "institution",
+            self.institution_account, False,
+        )
+
+    def test_institution_to_personal_automatic(self):
+        self.send_and_verify(
+            self.institution, self.personal,
+            "institution", "personal",
+            self.personal_account, False,
+        )
+
+    def test_personal_to_institution_explicit(self):
+        self.send_and_verify(
+            self.personal, self.institution,
+            "personal", "institution",
+            self.institution_account, True,
+        )
+
+    def test_institution_to_personal_explicit(self):
+        self.send_and_verify(
+            self.institution, self.personal,
+            "institution", "personal",
+            self.personal_account, True,
+        )
