@@ -41,7 +41,7 @@ ALLOWED_ATTRIBUTES = {
     "span": ["style"],
     "mark": ["style", "data-color"],
     "a": ["href", "title", "target", "rel"],
-    "img": ["src", "alt", "title", "width", "height", "data-width"],
+    "img": ["src", "alt", "title", "width", "height", "data-width", "style"],
 }
 
 

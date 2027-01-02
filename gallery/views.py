@@ -1,4 +1,5 @@
 import json
+from uuid import UUID
 from functools import wraps
 
 from django.core.exceptions import ValidationError, PermissionDenied
@@ -137,7 +138,17 @@ def target_profile_account(account_type, profile_id):
     if model is None:
         raise Http404
 
-    profiles = model.objects.filter(id=profile_id)
+    if profile_id.isdigit():
+        profiles = model.objects.filter(id=int(profile_id))
+    else:
+        try:
+            user_id = UUID(profile_id)
+        except (ValueError, TypeError, AttributeError):
+            raise Http404
+
+        profiles = model.objects.filter(
+            identity__user_id=user_id
+        )
 
     if account_type == "institution":
         profiles = profiles.filter(is_active=True)

@@ -344,6 +344,14 @@ class PersonalAccount(models.Model):
         related_name="personal_present_addresses",
     )
 
+    present_location = models.ForeignKey(
+        "organization.AdministrativeLocation",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="personal_present_locations",
+    )
+
     present_city = models.CharField(
         max_length=255,
         blank=True,

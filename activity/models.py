@@ -93,8 +93,21 @@ class Activity(models.Model):
         auto_now=True,
     )
 
+    scheduled_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    published_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["is_published", "scheduled_at"]),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=[
@@ -354,4 +367,117 @@ class ActivitySave(models.Model):
                 ],
                 name="central_save_account_idx",
             )
+        ]
+
+
+
+class ActivityPart(models.Model):
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SCHEDULED = "scheduled", "Scheduled"
+        PUBLISHED = "published", "Published"
+
+    activity = models.ForeignKey(
+        Activity,
+        on_delete=models.CASCADE,
+        related_name="parts",
+    )
+
+    blog_part = models.OneToOneField(
+        "blogs.BlogPart",
+        on_delete=models.SET_NULL,
+        related_name="shared_activity_part",
+        null=True,
+        blank=True,
+    )
+
+    title = models.CharField(
+        max_length=255,
+        blank=True,
+    )
+
+    content = models.TextField(blank=True)
+
+    position = models.PositiveIntegerField()
+
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.DRAFT,
+    )
+
+    scheduled_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    published_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    gallery_media_items = models.ManyToManyField(
+        "gallery.GalleryMedia",
+        through="ActivityPartMedia",
+        related_name="activity_part_attachments",
+        blank=True,
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["position", "id"]
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=["activity", "position"],
+                name="unique_activity_part_position",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(status="scheduled", scheduled_at__isnull=False)
+                    | ~models.Q(status="scheduled")
+                ),
+                name="activity_part_schedule_required",
+            ),
+        ]
+
+        indexes = [
+            models.Index(
+                fields=["status", "scheduled_at"],
+                name="activity_part_schedule_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Activity {self.activity_id} - Part {self.position}"
+
+
+class ActivityPartMedia(models.Model):
+    part = models.ForeignKey(
+        "activity.ActivityPart",
+        on_delete=models.CASCADE,
+        related_name="media_links",
+    )
+    media = models.ForeignKey(
+        "gallery.GalleryMedia",
+        on_delete=models.CASCADE,
+        related_name="activity_part_links",
+    )
+    position = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["position", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["part", "media"],
+                name="activity_part_unique_media",
+            ),
+            models.UniqueConstraint(
+                fields=["part", "position"],
+                name="activity_part_unique_position",
+            ),
         ]

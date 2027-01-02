@@ -1,3 +1,4 @@
+from core.services.part_media import prefetch_part_media
 from django.db import transaction
 import json
 
@@ -17,11 +18,12 @@ from identity.permissions import (
     require_authentication,
 )
 
-from .models import Activity, ActivityAppearance, ActivityComment, ActivityDefaultAppearance, ActivityLike, ActivitySave
+from .models import ActivityPart, Activity, ActivityAppearance, ActivityComment, ActivityDefaultAppearance, ActivityLike, ActivitySave
 from core.services.html_sanitizer import sanitize_html
 from core.services.image_processor import process_image
 from core.services.feature_access import get_feature_access
 from notifications.services import create_notification
+from .part_views import serialize_part
 from .services import (
     ActivityAccountError,
     resolve_active_activity_account,
@@ -198,6 +200,17 @@ def activity_create(request):
         else None
     )
 
+    from core.services.publishing import apply_publish_state
+
+    publish_state = Activity(is_published=True)
+    publish_error = apply_publish_state(publish_state, data)
+
+    if publish_error:
+        return JsonResponse(
+            {"detail": publish_error},
+            status=400,
+        )
+
     with transaction.atomic():
         activity = Activity.objects.create(
             gallery_media=gallery_media,
@@ -206,6 +219,9 @@ def activity_create(request):
             created_by=identity,
             category=category,
             activity_type=activity_type,
+            is_published=publish_state.is_published,
+            scheduled_at=publish_state.scheduled_at,
+            published_at=publish_state.published_at,
             content=content,
         )
 
@@ -234,6 +250,8 @@ def activity_create(request):
             "like_count": 0,
             "comment_count": 0,
             "is_published": activity.is_published,
+            "scheduled_at": activity.scheduled_at,
+            "published_at": activity.published_at,
             "created_at": activity.created_at,
             "updated_at": activity.updated_at,
         },
@@ -524,6 +542,20 @@ def _serialize_activity_feed(activities, actor_filter):
             ).values_list("target_object_id", flat=True)
         )
 
+    published_parts = {}
+
+    parts = prefetch_part_media(
+        ActivityPart.objects.filter(
+        activity_id__in=[activity.id for activity in activities],
+        status=ActivityPart.Status.PUBLISHED,
+    ).order_by("position", "id")
+    )
+
+    for part in parts:
+        published_parts.setdefault(
+            part.activity_id, []
+        ).append(serialize_part(part))
+
     results = []
 
     for activity in activities:
@@ -584,6 +616,7 @@ def _serialize_activity_feed(activities, actor_filter):
             "category": activity.category,
             "activity_type": activity.activity_type,
             "content": activity.content,
+            "parts": published_parts.get(activity.id, []),
             "gallery_photo": _activity_gallery_photo(activity),
             "gallery_photos": _activity_gallery_photos(activity),
             "liked": liked,
@@ -1167,6 +1200,17 @@ def institution_activity_create(request):
         else None
     )
 
+    from core.services.publishing import apply_publish_state
+
+    publish_state = Activity(is_published=True)
+    publish_error = apply_publish_state(publish_state, data)
+
+    if publish_error:
+        return JsonResponse(
+            {"detail": publish_error},
+            status=400,
+        )
+
     with transaction.atomic():
         activity = Activity.objects.create(
             **resolved["legacy_fields"],
@@ -1175,6 +1219,9 @@ def institution_activity_create(request):
             gallery_media=gallery_media,
             category=category,
             activity_type=activity_type,
+            is_published=publish_state.is_published,
+            scheduled_at=publish_state.scheduled_at,
+            published_at=publish_state.published_at,
             content=content,
         )
 
@@ -1201,6 +1248,8 @@ def institution_activity_create(request):
             "like_count": 0,
             "comment_count": 0,
             "is_published": activity.is_published,
+            "scheduled_at": activity.scheduled_at,
+            "published_at": activity.published_at,
             "created_at": activity.created_at,
             "updated_at": activity.updated_at,
         },
@@ -1549,3 +1598,81 @@ def saved_activity_list(request):
     data["has_more"] = has_more
 
     return JsonResponse(data)
+
+
+@csrf_exempt
+@require_http_methods(["PATCH"])
+@require_authentication
+def activity_publishing_update(request, activity_id):
+    from blogs.models import Blog
+    from core.services.publishing import apply_publish_state
+
+    if request.method != "PATCH":
+        return JsonResponse(
+            {"detail": "Method not allowed."},
+            status=405,
+        )
+
+    try:
+        data = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse(
+            {"detail": "Invalid JSON."},
+            status=400,
+        )
+
+    if not isinstance(data, dict):
+        return JsonResponse(
+            {"detail": "Invalid request data."},
+            status=400,
+        )
+
+    allowed = {"is_published", "scheduled_at"}
+
+    if not data or set(data) - allowed:
+        return JsonResponse(
+            {"detail": "Invalid publishing fields."},
+            status=400,
+        )
+
+    try:
+        resolved = resolve_active_activity_account(request)
+    except ActivityAccountError as exc:
+        return JsonResponse(
+            {"detail": str(exc)},
+            status=403,
+        )
+
+    with transaction.atomic():
+        activity = Activity.objects.select_for_update().filter(
+            id=activity_id,
+            **get_activity_publisher_filter(resolved),
+        ).first()
+
+        if activity is None:
+            return JsonResponse(
+                {"detail": "Activity not found."},
+                status=404,
+            )
+
+        error = apply_publish_state(activity, data)
+
+        if error:
+            return JsonResponse(
+                {"detail": error},
+                status=400,
+            )
+
+        activity.save(update_fields=[
+            "is_published",
+            "scheduled_at",
+            "published_at",
+            "updated_at",
+        ])
+
+    return JsonResponse({
+        "id": activity.id,
+        "is_published": activity.is_published,
+        "scheduled_at": activity.scheduled_at,
+        "published_at": activity.published_at,
+    })

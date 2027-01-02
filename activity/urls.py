@@ -1,10 +1,29 @@
 from django.urls import path
 
-from . import views
+from . import views, part_views
 from .dashboard_views import central_dashboard_engagement
 
 
+from .views import activity_publishing_update
+
 urlpatterns = [
+    path("<int:activity_id>/publishing/", activity_publishing_update),
+    path(
+        "<int:activity_id>/parts/",
+        part_views.activity_part_list_create,
+        name="activity-part-list-create",
+    ),
+    path(
+        "<int:activity_id>/parts/reorder/",
+        part_views.activity_part_reorder,
+        name="activity-part-reorder",
+    ),
+    path(
+        "<int:activity_id>/parts/<int:part_id>/",
+        part_views.activity_part_detail,
+        name="activity-part-detail",
+    ),
+
     path(
         "dashboard/engagement/",
         central_dashboard_engagement,

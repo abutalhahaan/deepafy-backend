@@ -2291,6 +2291,15 @@ def serialize_personal_account(personal_account):
             else None
         ),
 
+        "present_location_id":
+        personal_account.present_location_id,
+
+        "present_location_name": (
+            personal_account.present_location.name
+            if personal_account.present_location
+            else None
+        ),
+
         "present_city":
         personal_account.present_city,
 
@@ -3389,6 +3398,45 @@ def personal_account_update(request, identity_id):
         else:
             personal_account.present_country = None
 
+    if (
+        "present_country_id" in data
+        or "present_location_id" in data
+    ):
+        from companies.models import AdministrativeLocation
+
+        location_id = data.get("present_location_id")
+
+        if "present_location_id" in data:
+            if location_id is None:
+                personal_account.present_location = None
+            elif type(location_id) is not int:
+                return JsonResponse(
+                    {"detail": "Invalid location ID."},
+                    status=400,
+                )
+            else:
+                location = AdministrativeLocation.objects.filter(
+                    id=location_id,
+                    is_active=True,
+                    level__is_active=True,
+                    country_id=personal_account.present_country_id,
+                ).first()
+
+                if location is None:
+                    return JsonResponse(
+                        {"detail": "Location is invalid or does not match the selected country."},
+                        status=400,
+                    )
+
+                personal_account.present_location = location
+
+        elif personal_account.present_location_id:
+            if (
+                personal_account.present_location.country_id
+                != personal_account.present_country_id
+            ):
+                personal_account.present_location = None
+
     identity.save()
     personal_account.save()
 
@@ -3623,14 +3671,57 @@ def personal_appearance_settings_update(request, identity_id):
         "jobInterestsTransparent",
     }
 
-    if any(
-        key not in allowed_keys or not isinstance(value, bool)
-        for key, value in settings.items()
-    ):
-        return JsonResponse(
-            {"detail": "Invalid appearance_settings."},
-            status=400,
-        )
+    allowed_keys.add("achievementsTransparent")
+
+    blog_limits = {
+        "header": 100,
+        "filter": 100,
+        "card": 100,
+        "editor": 100,
+        "input": 100,
+        "blur": 20,
+    }
+
+    for key, value in settings.items():
+        if key == "blog":
+            if not isinstance(value, dict):
+                return JsonResponse(
+                    {"detail": "Invalid blog appearance settings."},
+                    status=400,
+                )
+
+            import re
+
+            blog_colors = {
+                "headerColor",
+                "filterColor",
+                "cardColor",
+                "editorColor",
+                "inputColor",
+            }
+
+            if any(
+                (
+                    not isinstance(amount, str)
+                    or re.fullmatch(r"#[0-9a-fA-F]{6}", amount) is None
+                )
+                if name in blog_colors
+                else (
+                    name not in blog_limits
+                    or type(amount) is not int
+                    or not 0 <= amount <= blog_limits[name]
+                )
+                for name, amount in value.items()
+            ):
+                return JsonResponse(
+                    {"detail": "Invalid blog appearance settings."},
+                    status=400,
+                )
+        elif key not in allowed_keys or not isinstance(value, bool):
+            return JsonResponse(
+                {"detail": "Invalid appearance_settings."},
+                status=400,
+            )
 
     personal_account.appearance_settings = {
         **(personal_account.appearance_settings or {}),

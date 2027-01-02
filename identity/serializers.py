@@ -143,6 +143,7 @@ class PersonalHobbySerializer(
 
 
 class PersonalAccountSerializer(serializers.ModelSerializer):
+    user_id = serializers.UUIDField(source="identity.user_id", read_only=True)
     permanent_country_name = serializers.CharField(
         source="permanent_country.name",
         read_only=True,
@@ -152,11 +153,17 @@ class PersonalAccountSerializer(serializers.ModelSerializer):
         read_only=True,
     )
 
+    present_location_name = serializers.CharField(
+        source="present_location.name",
+        read_only=True,
+    )
+
     class Meta:
         model = PersonalAccount
         fields = [
             "id",
             "identity",
+            "user_id",
             "display_name",
             "username",
             "permanent_country",
@@ -166,6 +173,8 @@ class PersonalAccountSerializer(serializers.ModelSerializer):
             "permanent_full_address",
             "present_country",
             "present_country_name",
+            "present_location",
+            "present_location_name",
             "present_city",
             "present_area",
             "present_full_address",
@@ -178,6 +187,8 @@ class PersonalAccountSerializer(serializers.ModelSerializer):
             "identity",
             "permanent_country_name",
             "present_country_name",
+            "present_location",
+            "present_location_name",
             "created_at",
             "updated_at",
         ]

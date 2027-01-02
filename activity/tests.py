@@ -1287,3 +1287,423 @@ class WorkspaceWallpaperUpdateIsolationTests(TestCase):
             )
             self.assertEqual(appearance.wallpaper.name, old_name)
             self.assertTrue(appearance.wallpaper.storage.exists(old_name))
+
+
+class ActivityPartAPITests(TestCase):
+    setUp = ActivityCentralEngineAPITests.setUp
+    auth_headers = ActivityCentralEngineAPITests.auth_headers
+    create_activity = ActivityCentralEngineAPITests.create_activity
+
+    def create_part(self, activity_id, account_type, **data):
+        payload = {
+            "title": "Part Title",
+            "content": "Part Content",
+        }
+        payload.update(data)
+
+        return self.client.post(
+            reverse(
+                "activity-part-list-create",
+                args=[activity_id],
+            ),
+            data=payload,
+            content_type="application/json",
+            **self.auth_headers(account_type),
+        )
+
+    def update_part(self, activity_id, part_id, account_type, **data):
+        return self.client.patch(
+            reverse(
+                "activity-part-detail",
+                args=[activity_id, part_id],
+            ),
+            data=data,
+            content_type="application/json",
+            **self.auth_headers(account_type),
+        )
+
+    def test_personal_account_can_create_part(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        response = self.create_part(
+            activity["id"],
+            account_type,
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["activity_id"], activity["id"])
+        self.assertEqual(response.json()["position"], 1)
+        self.assertEqual(response.json()["status"], "draft")
+
+    def test_institution_account_can_create_part(self):
+        account_type = AccountType.Type.INSTITUTION
+        activity = self.create_activity(account_type)
+
+        response = self.create_part(
+            activity["id"],
+            account_type,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+    def test_multiple_parts_do_not_create_new_activity(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        first = self.create_part(activity["id"], account_type)
+        second = self.create_part(activity["id"], account_type)
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+
+        self.assertEqual(first.json()["position"], 1)
+        self.assertEqual(second.json()["position"], 2)
+
+        self.assertEqual(Activity.objects.count(), 1)
+
+    def test_owner_can_edit_part(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+        part = self.create_part(activity["id"], account_type).json()
+
+        response = self.update_part(
+            activity["id"],
+            part["id"],
+            account_type,
+            title="Updated Part",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["title"], "Updated Part")
+
+    def test_owner_can_publish_part(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+        part = self.create_part(activity["id"], account_type).json()
+
+        response = self.update_part(
+            activity["id"],
+            part["id"],
+            account_type,
+            status="published",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "published")
+        self.assertIsNotNone(response.json()["published_at"])
+
+    def test_owner_can_schedule_part(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+        part = self.create_part(activity["id"], account_type).json()
+
+        scheduled_at = timezone.now() + timedelta(days=2)
+
+        response = self.update_part(
+            activity["id"],
+            part["id"],
+            account_type,
+            status="scheduled",
+            scheduled_at=scheduled_at.isoformat(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "scheduled")
+        self.assertIsNotNone(response.json()["scheduled_at"])
+        self.assertIsNone(response.json()["published_at"])
+
+    def test_schedule_requires_future_date(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+        part = self.create_part(activity["id"], account_type).json()
+
+        response = self.update_part(
+            activity["id"],
+            part["id"],
+            account_type,
+            status="scheduled",
+            scheduled_at=timezone.now().isoformat(),
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_other_account_cannot_edit_part(self):
+        owner = AccountType.Type.PERSONAL
+        other = AccountType.Type.INSTITUTION
+
+        activity = self.create_activity(owner)
+        part = self.create_part(activity["id"], owner).json()
+
+        response = self.update_part(
+            activity["id"],
+            part["id"],
+            other,
+            title="Unauthorized Edit",
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_reader_only_sees_published_parts(self):
+        owner = AccountType.Type.PERSONAL
+        reader = AccountType.Type.INSTITUTION
+
+        activity = self.create_activity(owner)
+
+        self.create_part(
+            activity["id"],
+            owner,
+            title="Draft",
+        )
+
+        published = self.create_part(
+            activity["id"],
+            owner,
+            title="Published",
+            status="published",
+        )
+
+        response = self.client.get(
+            reverse(
+                "activity-part-list-create",
+                args=[activity["id"]],
+            ),
+            **self.auth_headers(reader),
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        results = response.json()["results"]
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(
+            results[0]["id"],
+            published.json()["id"],
+        )
+
+    def test_owner_can_reorder_parts(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        first = self.create_part(
+            activity["id"],
+            account_type,
+        ).json()
+
+        second = self.create_part(
+            activity["id"],
+            account_type,
+        ).json()
+
+        response = self.client.post(
+            reverse(
+                "activity-part-reorder",
+                args=[activity["id"]],
+            ),
+            data={
+                "part_ids": [
+                    second["id"],
+                    first["id"],
+                ],
+            },
+            content_type="application/json",
+            **self.auth_headers(account_type),
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        response = self.client.get(
+            reverse(
+                "activity-part-list-create",
+                args=[activity["id"]],
+            ),
+            **self.auth_headers(account_type),
+        )
+
+        results = response.json()["results"]
+
+        self.assertEqual(
+            [item["id"] for item in results],
+            [second["id"], first["id"]],
+        )
+
+    def test_owner_can_delete_part_without_deleting_activity(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+        part = self.create_part(activity["id"], account_type).json()
+
+        response = self.client.delete(
+            reverse(
+                "activity-part-detail",
+                args=[activity["id"], part["id"]],
+            ),
+            **self.auth_headers(account_type),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            Activity.objects.filter(id=activity["id"]).exists()
+        )
+
+    def test_part_rejects_empty_title(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        response = self.create_part(
+            activity["id"],
+            account_type,
+            title="",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+
+class ActivityPublishingAPITests(TestCase):
+    setUp = ActivityCentralEngineAPITests.setUp
+    auth_headers = ActivityCentralEngineAPITests.auth_headers
+    create_activity = ActivityCentralEngineAPITests.create_activity
+
+    def publishing_url(self, activity_id):
+        return f"/api/activity/{activity_id}/publishing/"
+
+    def patch_publishing(self, account_type, activity_id, data):
+        return self.client.patch(
+            self.publishing_url(activity_id),
+            data=data,
+            content_type="application/json",
+            **self.auth_headers(account_type),
+        )
+
+    def future_time(self, days=2):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        return (timezone.now() + timedelta(days=days)).isoformat()
+
+    def test_schedule_activity(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        response = self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"scheduled_at": self.future_time()},
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(response.json()["is_published"])
+        self.assertIsNotNone(response.json()["scheduled_at"])
+
+    def test_publish_now(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"scheduled_at": self.future_time()},
+        )
+
+        response = self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"is_published": True},
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()["is_published"])
+        self.assertIsNone(response.json()["scheduled_at"])
+        self.assertIsNotNone(response.json()["published_at"])
+
+    def test_edit_schedule(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"scheduled_at": self.future_time(2)},
+        )
+
+        response = self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"scheduled_at": self.future_time(5)},
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(response.json()["is_published"])
+        self.assertIsNotNone(response.json()["scheduled_at"])
+
+    def test_cancel_schedule(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"scheduled_at": self.future_time()},
+        )
+
+        response = self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"is_published": False},
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertFalse(response.json()["is_published"])
+        self.assertIsNone(response.json()["scheduled_at"])
+
+    def test_other_account_cannot_update(self):
+        personal = AccountType.Type.PERSONAL
+        professional = AccountType.Type.PROFESSIONAL
+        activity = self.create_activity(personal)
+
+        response = self.patch_publishing(
+            professional,
+            activity["id"],
+            {"is_published": False},
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_authentication_required(self):
+        activity = self.create_activity(AccountType.Type.PERSONAL)
+
+        response = self.client.patch(
+            self.publishing_url(activity["id"]),
+            data={"is_published": False},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_past_schedule_rejected(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+        past = (timezone.now() - timedelta(days=1)).isoformat()
+
+        response = self.patch_publishing(
+            account_type,
+            activity["id"],
+            {"scheduled_at": past},
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_post_method_rejected(self):
+        account_type = AccountType.Type.PERSONAL
+        activity = self.create_activity(account_type)
+
+        response = self.client.post(
+            self.publishing_url(activity["id"]),
+            data={"is_published": False},
+            content_type="application/json",
+            **self.auth_headers(account_type),
+        )
+
+        self.assertEqual(response.status_code, 405)

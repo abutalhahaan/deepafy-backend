@@ -76,6 +76,7 @@ INSTALLED_APPS = [
     "notifications",
     "activity",
     "gallery",
+    "blogs.apps.BlogsConfig",
     "corsheaders",
 ]
 

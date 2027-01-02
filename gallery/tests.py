@@ -935,6 +935,28 @@ class GalleryProfileMappingTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
 
+    def test_personal_profile_uuid_mapping(self):
+        response = self.client.get(
+            self.profile_url(
+                "personal",
+                self.personal_identity.user_id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_institution_profile_uuid_mapping(self):
+        response = self.client.get(
+            self.profile_url(
+                "institution",
+                self.institution_identity.user_id,
+            ),
+            **self.auth,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
     def test_invalid_profile_rejected(self):
         response = self.client.get(
             self.profile_url("personal", 999999),

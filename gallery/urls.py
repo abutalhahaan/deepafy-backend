@@ -16,7 +16,7 @@ urlpatterns = [
     ),
 
     path(
-        "profiles/<str:account_type>/<int:profile_id>/",
+        "profiles/<str:account_type>/<str:profile_id>/",
         views.profile_gallery,
         name="gallery-profile",
     ),
